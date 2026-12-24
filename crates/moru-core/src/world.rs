@@ -3,6 +3,7 @@
 
 pub(crate) mod fields;
 pub(crate) mod nbt;
+pub mod pack;
 mod region;
 mod snapshot;
 
@@ -38,6 +39,7 @@ pub enum FieldKind {
     DisplayText,
     ItemName,
     ItemLore,
+    Language,
 }
 
 impl FieldKind {
@@ -48,6 +50,7 @@ impl FieldKind {
             Self::BookPage => 1024,
             Self::ItemName | Self::ItemLore => 256,
             Self::DisplayText => 2048,
+            Self::Language => 8192,
         }
     }
 
@@ -55,6 +58,7 @@ impl FieldKind {
         match self {
             Self::BookPage => 14,
             Self::DisplayText => 64,
+            Self::Language => 256,
             _ => 1,
         }
     }
@@ -83,6 +87,8 @@ pub struct WorldScan {
     pub chunks: usize,
     pub unsupported: Vec<UnsupportedChunk>,
     pub fields: Vec<WorldField>,
+    pub empty_entities: Vec<String>,
+    pub pack: Option<pack::Report>,
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -106,6 +112,18 @@ pub fn verify(source: &Path, digest: &str) -> Result<(), String> {
 }
 
 pub fn scan(source: &Path) -> Result<WorldScan, String> {
+    scan_with_pack(source, None)
+}
+
+pub fn scan_with_pack(source: &Path, options: Option<pack::Options>) -> Result<WorldScan, String> {
+    scan_selected(source, options, None)
+}
+
+pub fn scan_selected(
+    source: &Path,
+    options: Option<pack::Options>,
+    external: Option<PathBuf>,
+) -> Result<WorldScan, String> {
     let snapshot = Snapshot::open(source)?;
     let mut result = WorldScan {
         digest: String::new(),
@@ -119,15 +137,30 @@ pub fn scan(source: &Path) -> Result<WorldScan, String> {
         chunks: 0,
         unsupported: Vec::new(),
         fields: Vec::new(),
+        empty_entities: Vec::new(),
+        pack: options
+            .map(|opts| pack::Report::new(opts, &snapshot, external))
+            .transpose()?,
     };
     let mut unsupported = BTreeMap::new();
     let mut buffers = Buffers::default();
     let mut inflated = 0u64;
     let mut text_bytes = 0;
     result.digest = snapshot.fingerprint(None, |path, file| {
+        if let Some(pack) = &mut result.pack {
+            pack.inspect(path, file)?;
+        }
         let Some(contents) = contents(path) else {
             return Ok(());
         };
+        // Some saves contain empty entity placeholders. Keep them in the
+        // fingerprint and the copy. Never accept a partial region header.
+        if matches!(contents, Contents::Entities)
+            && file.metadata().map_err(|err| context(path, err))?.len() == 0
+        {
+            result.empty_entities.push(region_name(path));
+            return Ok(());
+        }
         result.regions += 1;
         if result.regions > MAX_REGIONS {
             return Err(LIMIT.into());
@@ -152,6 +185,11 @@ pub fn scan(source: &Path) -> Result<WorldScan, String> {
                     inflated += bytes.len() as u64;
                     if inflated > MAX_INFLATED {
                         return Err(LIMIT.into());
+                    }
+                    if let Some(pack) = &mut result.pack {
+                        pack.chunk(path, n, bytes, contents, snapshot.version)
+                            .map_err(|error| scoped(path, error))?;
+                        continue;
                     }
                     fields::visit(
                         bytes,
@@ -186,6 +224,9 @@ pub fn scan(source: &Path) -> Result<WorldScan, String> {
             count,
         })
         .collect();
+    if let Some(pack) = &mut result.pack {
+        result.fields = pack.finish(snapshot.pack_format)?;
+    }
     Ok(result)
 }
 
@@ -272,6 +313,10 @@ fn scoped(path: &Path, error: String) -> String {
 
 fn splice(original: &[u8], mut patches: Vec<Patch>) -> Result<Vec<u8>, String> {
     patches.sort_unstable_by_key(|patch| patch.span.start);
+    apply_patches(original, &patches)
+}
+
+fn apply_patches(original: &[u8], patches: &[Patch]) -> Result<Vec<u8>, String> {
     let len = patches.iter().fold(original.len(), |size, patch| {
         size + patch.bytes.len() - patch.span.len()
     });

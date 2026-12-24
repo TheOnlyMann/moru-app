@@ -21,6 +21,20 @@ pub(super) fn visit(
     source: &str,
     mut visit: impl FnMut(usize, Value<'_>, SourceMap<'_>) -> Result<(), String>,
 ) -> Result<(), String> {
+    lines(source, |line, command, map| {
+        if let Some(argument) = component_argument(command) {
+            let component = value::parse_command(argument, command.len() - argument.len())
+                .map_err(|error| format!("mcfunction line {line}: {error}"))?;
+            visit(line, component, map)?;
+        }
+        Ok(())
+    })
+}
+
+pub(super) fn lines(
+    source: &str,
+    mut visit: impl FnMut(usize, &str, SourceMap<'_>) -> Result<(), String>,
+) -> Result<(), String> {
     let mut rest = source.strip_prefix('\u{feff}').unwrap_or(source);
     let mut number = 0;
     let mut first_line = 0;
@@ -57,11 +71,7 @@ pub(super) fn visit(
             }
             (joined.as_str(), SourceMap::Continued(&pieces))
         };
-        if let Some(argument) = component_argument(line) {
-            let component = value::parse_command(argument, line.len() - argument.len())
-                .map_err(|error| format!("mcfunction line {first_line}: {error}"))?;
-            visit(first_line, component, map)?;
-        }
+        visit(first_line, line, map)?;
         joined.clear();
         pieces.clear();
     }
@@ -88,13 +98,14 @@ fn physical_line(source: &str) -> (&str, &str) {
     (line, tail)
 }
 
-fn component_argument(line: &str) -> Option<&str> {
+pub(super) fn component_argument(line: &str) -> Option<&str> {
     if line.starts_with(['#', '$']) {
         return None;
     }
     let mut args = Arguments(line);
     loop {
-        match args.take()? {
+        let name = args.take()?;
+        match name.strip_prefix("minecraft:").unwrap_or(name) {
             "execute" => args.execute_prefix()?,
             "tellraw" => {
                 args.take()?;

@@ -209,7 +209,9 @@ enum Command {
         id: Uuid,
         token: Uuid,
     },
-    WorldScan {},
+    WorldScan {
+        pack: Option<moru_core::world::pack::Options>,
+    },
     WorldTranslate {
         digest: String,
         source: String,
@@ -529,7 +531,7 @@ async fn dispatch(backend: Workbench, command: Command, reply: Reply) {
                 .await,
         ),
         PictureSave { id, token } => reply.finish(backend.picture_save(id, token).await),
-        WorldScan {} => reply.finish(backend.world_scan().await),
+        WorldScan { pack } => reply.finish(backend.world_scan(pack).await),
         WorldTranslate {
             digest,
             source,

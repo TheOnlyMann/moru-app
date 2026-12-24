@@ -46,6 +46,10 @@ impl<'a> Tag<'a> {
             .flatten()
     }
 
+    pub fn double(self) -> Option<f64> {
+        (self.ty == 6).then(|| f64::from_be_bytes(self.bytes.try_into().expect("double tag")))
+    }
+
     pub fn int(self) -> Option<i32> {
         (self.ty == 3).then(|| i32::from_be_bytes(self.bytes.try_into().expect("int tag")))
     }

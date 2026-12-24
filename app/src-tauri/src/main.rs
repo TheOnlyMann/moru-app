@@ -158,7 +158,7 @@ commands! {
     picture_analyze(id:Uuid,model:String,source:String,target:String) -> Vec<PictureRegion>;
     picture_preview(id:Uuid,regions:Vec<PictureRegion>,mode:PictureMode,model:String,target:String,overlay:Option<String>) -> PicturePreview;
     picture_save(id:Uuid,token:Uuid) -> Option<String>;
-    world_scan() -> Option<Arc<WorldScan>>;
+    world_scan(pack:Option<moru_core::world::pack::Options>) -> Option<Arc<WorldScan>>;
     world_translate(digest:String,source:String,target:String,model:String) -> WorldProposal;
     world_copy(digest:String,changes:Vec<WorldChange>) -> Option<String>;
     save_settings(settings: Settings) -> Settings;

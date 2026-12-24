@@ -341,7 +341,7 @@ type Commands = {
   picture_analyze: [{id:string; model:string; source:string; target:string}, PictureRegion[]];
   picture_preview: [{id:string; regions:PictureRegion[]; mode:'box'|'redraw'; model:string; target:string; overlay:string|null},{token:string; png:string}];
   picture_save: [{id:string; token:string},string|null];
-  world_scan: [Empty, WorldScan|null];
+  world_scan: [{pack?:LanguagePair & {force:boolean;external:boolean;dedup:"global"|"context"|"none"}}, WorldScan|null];
   world_translate: [{digest:string;source:string;target:string;model:string},WorldProposal];
   world_copy: [{digest:string;changes:WorldChange[]},string|null];
   save_settings: [{ settings: Settings }, Settings];

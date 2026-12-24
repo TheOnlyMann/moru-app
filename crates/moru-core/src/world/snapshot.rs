@@ -80,6 +80,7 @@ pub(super) struct Snapshot {
     entries: Vec<Entry>,
     pub root: PathBuf,
     pub version: i32,
+    pub pack_format: u32,
 }
 
 impl Snapshot {
@@ -93,7 +94,7 @@ impl Snapshot {
             return Err(BAD_LEVEL.into());
         }
         let session = session(&root.join(LOCK))?;
-        let version = level_version(&root.join("level.dat"))?;
+        let (version, pack_format) = level_version(&root.join("level.dat"))?;
         let entries = inventory(&root)?;
         let snapshot = Self {
             session,
@@ -102,6 +103,7 @@ impl Snapshot {
             entries,
             root,
             version,
+            pack_format,
         };
         snapshot.verify_session(&snapshot.entries)?;
         Ok(snapshot)
@@ -327,7 +329,7 @@ fn session(path: &Path) -> Result<Option<Session>> {
     }))
 }
 
-fn level_version(path: &Path) -> Result<i32> {
+fn level_version(path: &Path) -> Result<(i32, u32)> {
     let file = open_read(path).map_err(|_| BAD_LEVEL)?;
     if !file
         .metadata()
@@ -342,10 +344,38 @@ fn level_version(path: &Path) -> Result<i32> {
     if data.get(b"version").and_then(Tag::int) != Some(19133) {
         return Err(BAD_LEVEL.into());
     }
-    Ok(data
+    let version = data
         .get(b"DataVersion")
         .and_then(Tag::int)
-        .unwrap_or_default())
+        .unwrap_or_default();
+    // Some detached saves lack Version.Name. Use the release DataVersion
+    // boundaries from the Java version history in that case.
+    let format = match version {
+        5023.. => 97,
+        4903.. => 88,
+        4786.. => 84,
+        4671.. => 75,
+        4554.. => 69,
+        4438.. => 64,
+        4435.. => 63,
+        4325.. => 55,
+        4189.. => 46,
+        4080.. => 42,
+        3953.. => 34,
+        3837.. => 32,
+        3698.. => 22,
+        3578.. => 18,
+        3463.. => 15,
+        3337.. => 13,
+        3218.. => 12,
+        3105.. => 9,
+        2860.. => 8,
+        2724.. => 7,
+        2578.. => 6,
+        2566.. => 5,
+        _ => 0,
+    };
+    Ok((version, format))
 }
 
 fn inventory(root: &Path) -> Result<Vec<Entry>> {
@@ -406,7 +436,7 @@ fn ordinary(meta: &Metadata) -> bool {
 }
 
 #[cfg(unix)]
-fn open_read(path: &Path) -> io::Result<File> {
+pub(super) fn open_read(path: &Path) -> io::Result<File> {
     use rustix::fs::{Mode, OFlags, open};
     Ok(File::from(open(
         path,
@@ -416,7 +446,7 @@ fn open_read(path: &Path) -> io::Result<File> {
 }
 
 #[cfg(windows)]
-fn open_read(path: &Path) -> io::Result<File> {
+pub(super) fn open_read(path: &Path) -> io::Result<File> {
     use std::os::windows::fs::OpenOptionsExt;
     const OPEN_REPARSE_POINT: u32 = 0x0020_0000;
     const SHARE_READ_WRITE: u32 = 3;
@@ -432,7 +462,7 @@ fn open_read(path: &Path) -> io::Result<File> {
 }
 
 #[cfg(not(any(unix, windows)))]
-fn open_read(path: &Path) -> io::Result<File> {
+pub(super) fn open_read(path: &Path) -> io::Result<File> {
     File::open(path)
 }
 

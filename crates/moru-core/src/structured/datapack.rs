@@ -9,6 +9,7 @@ mod structure;
 #[cfg(test)]
 mod tests;
 mod value;
+pub(crate) mod world;
 
 use std::{fmt, fmt::Write, ops::Range};
 

@@ -1,5 +1,6 @@
 //! Only these paths are player-visible targets. In particular, don't descend
-//! into arbitrary item inventories, command fields, or component actions.
+//! into arbitrary inventories or component actions. Only pack extraction
+//! may inspect a command block's Command for visible component arguments.
 //! https://minecraft.wiki/w/Block_entity_format
 //! https://minecraft.wiki/w/Entity_format
 //! https://minecraft.wiki/w/Special:PermanentLink/3277044 (written book pages)
@@ -22,11 +23,13 @@ pub(super) enum Contents {
 }
 
 #[derive(Clone, Copy)]
-enum Codec {
+pub(super) enum Codec {
     Legacy,
     Direct,
+    Command,
 }
 
+#[derive(Debug)]
 pub(super) struct Patch {
     pub span: Range<usize>,
     pub bytes: Vec<u8>,
@@ -40,11 +43,35 @@ pub(super) fn visit<'a>(
     world_version: i32,
     select: impl FnMut(usize, usize, FieldKind, Option<u16>, &str) -> Result<Selection<'a>, String>,
 ) -> Result<Vec<Patch>, String> {
-    let root = Tag::root(bytes)?;
     let mut fields = Fields {
         select,
         patches: Vec::new(),
     };
+    components(
+        bytes,
+        contents,
+        world_version,
+        |_, _, tag, codec, kind, part| {
+            // Never offer an executable command to direct world editing.
+            if matches!(codec, Codec::Command) {
+                return Ok(());
+            }
+            fields.component(tag, codec, kind, part)
+        },
+    )?;
+    Ok(fields.patches)
+}
+
+// Both export modes use the same allowlist. Structural replacements also
+// need the parent to preserve the element type of homogeneous NBT lists.
+pub(super) fn components(
+    bytes: &[u8],
+    contents: Contents,
+    world_version: i32,
+    visit: impl FnMut(Tag<'_>, Tag<'_>, Tag<'_>, Codec, FieldKind, Option<u16>) -> Result<(), String>,
+) -> Result<(), String> {
+    let root = Tag::root(bytes)?;
+    let mut fields = Walker(visit);
     let mut version = world_version;
     let mut level = None;
     let mut blocks = None;
@@ -80,26 +107,36 @@ pub(super) fn visit<'a>(
     if let Some(entities) = entities {
         fields.entities(entities, codec)?;
     }
-    Ok(fields.patches)
+    Ok(())
 }
 
-struct Fields<F> {
-    select: F,
-    patches: Vec<Patch>,
-}
+struct Walker<F>(F);
 
-impl<'a, F> Fields<F>
+impl<F> Walker<F>
 where
-    F: FnMut(usize, usize, FieldKind, Option<u16>, &str) -> Result<Selection<'a>, String>,
+    F: FnMut(Tag<'_>, Tag<'_>, Tag<'_>, Codec, FieldKind, Option<u16>) -> Result<(), String>,
 {
     fn block(&mut self, block: Tag<'_>, codec: Codec) -> Result<(), String> {
         let Some(id) = block.get(b"id").and_then(Tag::string) else {
             return Ok(());
         };
         let kind = match id.as_ref() {
+            "Control" | "command_block" | "minecraft:command_block" => {
+                if let Some(command) = block.get(b"Command") {
+                    (self.0)(
+                        block,
+                        block,
+                        command,
+                        Codec::Command,
+                        FieldKind::Language,
+                        None,
+                    )?;
+                }
+                return Ok(());
+            }
             "Sign" | "sign" | "minecraft:sign" => FieldKind::Sign,
             "hanging_sign" | "minecraft:hanging_sign" => FieldKind::HangingSign,
-            "lectern" | "minecraft:lectern" => return self.book(block.get(b"Book"), codec),
+            "lectern" | "minecraft:lectern" => return self.book(block, block.get(b"Book"), codec),
             _ => return Ok(()),
         };
         for (index, key) in [b"Text1", b"Text2", b"Text3", b"Text4"]
@@ -107,7 +144,7 @@ where
             .enumerate()
         {
             if let Some(tag) = block.get(key) {
-                self.component(tag, Codec::Legacy, kind, part_index(index))?;
+                (self.0)(block, block, tag, Codec::Legacy, kind, part_index(index))?;
             }
         }
         for (side, key) in [b"front_text".as_slice(), b"back_text"]
@@ -116,14 +153,21 @@ where
         {
             if let Some(lines) = block.get(key).and_then(|side| side.get(b"messages")) {
                 for (index, tag) in lines.list().take(4).enumerate() {
-                    self.component(list_value(tag), codec, kind, part_index(index + side * 4))?;
+                    (self.0)(
+                        block,
+                        lines,
+                        list_value(tag),
+                        codec,
+                        kind,
+                        part_index(index + side * 4),
+                    )?;
                 }
             }
         }
         Ok(())
     }
 
-    fn book(&mut self, book: Option<Tag<'_>>, codec: Codec) -> Result<(), String> {
+    fn book(&mut self, block: Tag<'_>, book: Option<Tag<'_>>, codec: Codec) -> Result<(), String> {
         let Some(book) = book else { return Ok(()) };
         if !book.get(b"id").and_then(Tag::string).is_some_and(|value| {
             matches!(value.as_ref(), "minecraft:written_book" | "written_book")
@@ -132,7 +176,14 @@ where
         }
         if let Some(pages) = book.get(b"tag").and_then(|tag| tag.get(b"pages")) {
             for (index, page) in pages.list().take(100).enumerate() {
-                self.component(page, Codec::Legacy, FieldKind::BookPage, part_index(index))?;
+                (self.0)(
+                    block,
+                    pages,
+                    page,
+                    Codec::Legacy,
+                    FieldKind::BookPage,
+                    part_index(index),
+                )?;
             }
         }
         if let Some(pages) = book
@@ -154,7 +205,9 @@ where
                 if raw.is_none() && page.get(b"filtered").is_some() {
                     continue;
                 }
-                self.component(
+                (self.0)(
+                    block,
+                    if raw.is_some() { page } else { pages },
                     raw.unwrap_or(page),
                     codec,
                     FieldKind::BookPage,
@@ -172,7 +225,7 @@ where
                 let item = match id {
                     "text_display" => {
                         if let Some(text) = entity.get(b"text") {
-                            self.component(text, codec, FieldKind::DisplayText, None)?;
+                            (self.0)(entity, entity, text, codec, FieldKind::DisplayText, None)?;
                         }
                         None
                     }
@@ -192,10 +245,10 @@ where
                     .get(b"CustomName")
                     .or_else(|| entity.get(b"custom_name"))
                 {
-                    self.component(name, codec, FieldKind::ItemName, None)?;
+                    (self.0)(entity, entity, name, codec, FieldKind::ItemName, None)?;
                 }
                 if let Some(item) = item {
-                    self.item(item, codec)?;
+                    self.item(entity, item, codec)?;
                 }
             }
             if let Some(passengers) = entity.get(b"Passengers") {
@@ -205,16 +258,23 @@ where
         Ok(())
     }
 
-    fn item(&mut self, item: Tag<'_>, codec: Codec) -> Result<(), String> {
+    fn item(&mut self, entity: Tag<'_>, item: Tag<'_>, codec: Codec) -> Result<(), String> {
         if item.get(b"id").and_then(Tag::string).is_none() {
             return Ok(());
         }
         if let Some(display) = item.get(b"tag").and_then(|tag| tag.get(b"display")) {
             if let Some(name) = display.get(b"Name") {
-                self.component(name, Codec::Legacy, FieldKind::ItemName, None)?;
+                (self.0)(
+                    entity,
+                    display,
+                    name,
+                    Codec::Legacy,
+                    FieldKind::ItemName,
+                    None,
+                )?;
             }
             if let Some(lore) = display.get(b"Lore") {
-                self.lore(lore, Codec::Legacy)?;
+                self.lore(entity, lore, Codec::Legacy)?;
             }
         }
         if let Some(components) = item.get(b"components") {
@@ -224,9 +284,9 @@ where
                     | b"custom_name"
                     | b"minecraft:item_name"
                     | b"item_name" => {
-                        self.component(value, codec, FieldKind::ItemName, None)?;
+                        (self.0)(entity, components, value, codec, FieldKind::ItemName, None)?;
                     }
-                    b"minecraft:lore" | b"lore" => self.lore(value, codec)?,
+                    b"minecraft:lore" | b"lore" => self.lore(entity, value, codec)?,
                     _ => {}
                 }
             }
@@ -234,9 +294,11 @@ where
         Ok(())
     }
 
-    fn lore(&mut self, list: Tag<'_>, codec: Codec) -> Result<(), String> {
+    fn lore(&mut self, entity: Tag<'_>, list: Tag<'_>, codec: Codec) -> Result<(), String> {
         for (index, line) in list.list().take(256).enumerate() {
-            self.component(
+            (self.0)(
+                entity,
+                list,
                 list_value(line),
                 codec,
                 FieldKind::ItemLore,
@@ -245,7 +307,17 @@ where
         }
         Ok(())
     }
+}
 
+struct Fields<F> {
+    select: F,
+    patches: Vec<Patch>,
+}
+
+impl<'a, F> Fields<F>
+where
+    F: FnMut(usize, usize, FieldKind, Option<u16>, &str) -> Result<Selection<'a>, String>,
+{
     fn component(
         &mut self,
         tag: Tag<'_>,
@@ -477,7 +549,7 @@ pub(crate) fn direct(
     Ok(())
 }
 
-fn eligible(text: &str, kind: FieldKind) -> bool {
+pub(super) fn eligible(text: &str, kind: FieldKind) -> bool {
     text.len() <= kind.max_units() * 4
         && text.chars().any(char::is_alphabetic)
         && !text

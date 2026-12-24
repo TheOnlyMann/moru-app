@@ -11,6 +11,10 @@
   const id = $props.id();
   type Operation = 'scan' | 'translate' | 'copy';
   type Row = { field: WorldField; value: string; hasSuggestion: boolean; checked: boolean };
+  let resourcePack = $state(true);
+  let force = $state(false);
+  let external = $state(false);
+  let dedup = $state<'global' | 'context' | 'none'>('context');
   let scan = $state.raw<WorldScan | null>(null);
   let review = $state.raw<{ pair: LanguagePair; model: string | null; proposal: WorldProposal | null } | null>(null);
   let rows = $state<Row[]>([]);
@@ -18,6 +22,8 @@
   let problem = $state<string | null>(null);
   let output = $state<string | null>(null);
   let page = $state(0);
+  let packOnly = $derived(scan?.pack != null && !scan.pack.options.force);
+  let pair = $derived(scan?.pack ? { source: scan.pack.options.source, target: scan.pack.options.target } : wb.pair);
   const pageSize = 20;
   let t = $derived(worldText(wb.locale));
   let model = $derived(wb.settings?.translate_model ?? '');
@@ -55,15 +61,22 @@
     document.getElementById(`${id}-${part}`)?.focus();
   }
 
+  function resetScan() {
+    scan = null;
+    review = null;
+    rows = [];
+    page = 0;
+    output = null;
+    problem = null;
+  }
+
   function chooseWorld() {
     return perform('scan', async () => {
-      const picked = await wb.client.call('world_scan', {});
+      const pack = resourcePack ? { ...wb.pair, force, external, dedup } : undefined;
+      const picked = await wb.client.call('world_scan', { pack });
       if (!picked) return;
+      resetScan();
       scan = picked;
-      review = null;
-      rows = [];
-      page = 0;
-      output = null;
       void focusHeading('world');
     });
   }
@@ -78,17 +91,17 @@
   }
 
   function manualReview() {
-    if (scan && !busy) openReview(scan, wb.pair, null, null);
+    if (scan && !busy) openReview(scan, pair, null, null);
   }
 
   function translate() {
     const world = scan;
     if (!world?.fields.length || !model || !wb.validPair) return;
-    const pair = wb.pair;
+    const chosenPair = pair;
     const chosenModel = model;
     return perform('translate', async () => {
-      const proposal = await wb.client.call('world_translate', { digest: world.digest, ...pair, model: chosenModel });
-      openReview(world, pair, chosenModel, proposal);
+      const proposal = await wb.client.call('world_translate', { digest: world.digest, ...chosenPair, model: chosenModel });
+      openReview(world, chosenPair, chosenModel, proposal);
     });
   }
 
@@ -102,7 +115,7 @@
 
   function writeCopy() {
     const world = scan;
-    if (!world || !selected.length) return;
+    if (!world || (!selected.length && !world.pack?.extracted)) return;
     const changes = selected.map(({ field, value }) => ({ id: field.id, text: value }));
     return perform('copy', async () => {
       const destination = await wb.client.call('world_copy', { digest: world.digest, changes });
@@ -117,12 +130,49 @@
 <Window title={wb.text.world} closeLabel={wb.text.close} {close} locked={busy !== null} width={920}>
   <div class="world stack">
     <section class="world-summary stack" aria-label={t.choose}>
+      <div class="actions">
+        <label class="inline-check"><input type="checkbox" bind:checked={resourcePack} disabled={busy !== null} onchange={resetScan} />{t.pack}</label>
+        {#if resourcePack}
+          <label class="inline-check"><input type="checkbox" bind:checked={force} disabled={busy !== null} onchange={resetScan} />Force Extraction</label>
+          <label class="inline-check"><input type="checkbox" bind:checked={external} disabled={busy !== null} onchange={resetScan} />{t.externalPack}</label>
+          <span class="mono factline">{pair.source} → {pair.target}</span>
+        {/if}
+      </div>
+      {#if resourcePack}
+        {#if force}
+          <label class="actions">{t.dedup}
+            <select class="control" bind:value={dedup} disabled={busy !== null} onchange={resetScan}>
+              <option value="context">{t.context} (context)</option>
+              <option value="global">{t.global} (global)</option>
+              <option value="none">{t.none} (none)</option>
+            </select>
+          </label>
+        {/if}
+        <p class="detail-text">{force ? t.extract : t.packOnly} {external ? t.chooseZip : ''}</p>
+        {#if !wb.validPair}<p class="danger-text">{wb.text.invalidPair}</p>{/if}
+      {/if}
       <div class="actions justify-between">
         <h3 id={`${id}-world`} tabindex="-1" class="world-name"><Folder size={18} strokeWidth={1.5} aria-hidden="true" />{scan ? shownPath(scan.world) : wb.text.noFolder}</h3>
-        <button class={['control', { primary: !scan }]} type="button" disabled={busy !== null} onclick={chooseWorld}>{t.choose}</button>
+        <button class={['control', { primary: !scan }]} type="button" disabled={busy !== null || (resourcePack && !wb.validPair)} onclick={chooseWorld}>{t.choose}</button>
       </div>
       {#if scan}
         <p class="factline">{wb.number(scan.regions)} {t.regions} · {wb.number(scan.chunks)} {t.chunks} · {wb.number(scan.fields.length)} {wb.text.strings}</p>
+        {#if scan.empty_entities.length}
+          <details class="detail-text">
+            <summary class="warning-text">{t.emptyRegions} · {wb.number(scan.empty_entities.length)}</summary>
+            {#each scan.empty_entities as path}<div class="location mono">{path}</div>{/each}
+          </details>
+        {/if}
+        {#if scan.pack}
+          <p class="factline mono">{scan.pack.input ?? '∅'} → {packOnly ? 'resources.zip' : scan.pack.destination}{#if scan.pack.options.force && scan.pack.fallback} · fallback{/if}</p>
+          <p class="factline">{t.references} · {wb.number(Object.values(scan.pack.references).reduce((sum, n) => sum + n, 0))} · {t.extracted} · {wb.number(scan.pack.extracted)}</p>
+          {#if scan.pack.missing.length}
+            <details class="detail-text">
+              <summary class="warning-text">{t.missing} · {wb.number(scan.pack.missing.length)}</summary>
+              {#each scan.pack.missing as key}<div class="location mono">{key}</div>{/each}
+            </details>
+          {/if}
+        {/if}
         {#if unsupported}
           <details class="detail-text">
             <summary class="warning-text">{wb.number(unsupported)} · {t.unsupported}</summary>
@@ -136,13 +186,13 @@
         {#if !scan.fields.length}<p class="subtle" role="status">{t.empty}</p>{/if}
       {:else}
         <p class="detail-text">{t.closed}</p>
-        <p class="factline">{t.scope}</p>
+        <p class="factline">{t.scope}{#if resourcePack} · {t.commands}{/if}</p>
       {/if}
     </section>
-    <p class="detail-text">{t.local}</p>
+    <p class="detail-text">{resourcePack ? t.packLocal : t.local}</p>
 
     {#if busy}
-      <p class="factline" role="status">{busy === 'scan' ? t.scan : busy === 'translate' ? t.translating : t.copying}</p>
+      <p class="factline" role="status">{busy === 'scan' ? t.scan : busy === 'translate' ? t.translating : packOnly ? t.savingPack : t.copying}</p>
     {/if}
     {#if problem}
       <div class="issue stack" role="alert">
@@ -154,13 +204,13 @@
     {#if scan?.fields.length && !review}
       <section class="world-actions stack" aria-label={t.translate}>
         <div class="actions">
-          <span class="mono" title={wb.text.sourceLocale}>{wb.pair.source}</span><span aria-hidden="true">→</span>
-          <span class="mono" title={wb.text.targetLocale}>{wb.pair.target}</span>
+          <span class="mono" title={wb.text.sourceLocale}>{pair.source}</span><span aria-hidden="true">→</span>
+          <span class="mono" title={wb.text.targetLocale}>{pair.target}</span>
           <span class="subtle">·</span><span class="mono" title={wb.text.translateModel}>{model || wb.text.noModel}</span>
           {#if cost}<span class="subtle">·</span><span>{cost}</span>{/if}
         </div>
         {#if !wb.validPair}<p class="danger-text">{wb.text.invalidPair}</p>{/if}
-        <p class="detail-text">{t.privacy}</p>
+        <p class="detail-text">{scan?.pack ? t.packPrivacy : t.privacy}</p>
         <div class="actions justify-end">
           <button class="control primary" type="button" disabled={busy !== null} onclick={manualReview}>{t.manual}</button>
           <button class="control" type="button" disabled={busy !== null || !model || !wb.validPair} onclick={translate}>{t.translate}</button>
@@ -178,7 +228,7 @@
           <p class="warning-text" role="status">{t.noProposals}</p>
           {#if !rows.some(isEdited)}
             <div class="stack">
-              <p class="detail-text">{t.privacy}</p>
+              <p class="detail-text">{scan?.pack ? t.packPrivacy : t.privacy}</p>
               <div class="actions">
                 <button class="control" type="button" disabled={busy !== null || !model || !wb.validPair} onclick={translate}>{wb.text.retranslate}</button>
                 {#if cost}<span class="factline">{cost}</span>{/if}
@@ -193,7 +243,7 @@
           </details>
         {/if}
         <div class="actions justify-between">
-          <p class="factline">{t.review}</p>
+          <p class="factline">{scan?.pack ? t.packReview : t.review}</p>
           <button class="control quiet" type="button" disabled={busy !== null || !shown.some(isEdited)} onclick={selectPage}>{wb.text.selectShown}</button>
         </div>
         <div class="world-table">
@@ -208,7 +258,15 @@
                   <strong>{kind}{#if row.field.part !== null} · {wb.number(row.field.part)}{/if}</strong>
                 </label>
                 <code class="mono location">{row.field.id}</code>
+                {#if scan?.pack}
+                  <span class="factline">{t.references} · {wb.number(Object.hasOwn(scan.pack.references, row.field.id) ? scan.pack.references[row.field.id]! : 0)}</span>
+                {/if}
               </div>
+              {#if scan?.pack && Object.hasOwn(scan.pack.contexts, row.field.id)}
+                {#each scan.pack.contexts[row.field.id] ?? [] as hint}
+                  <p class="factline location mono">{hint}</p>
+                {/each}
+              {/if}
               <div class="comparison">
                 <p class="source" lang={review.pair.source.replaceAll('_', '-')} dir="auto"><span class="sr-only">{wb.text.source}: </span>{row.field.source}</p>
                 <div class="stack">
@@ -233,15 +291,15 @@
       </section>
       <div class="actions justify-end copy-bar">
         <span class="factline" role="status">{wb.text.selected} · {wb.number(selected.length)}</span>
-        <button class="control primary" type="button" disabled={busy !== null || !selected.length} onclick={writeCopy}>
-          <FolderOpen size={16} strokeWidth={1.5} />{t.destination}
+        <button class="control primary" type="button" disabled={busy !== null || (!selected.length && !scan?.pack?.extracted)} onclick={writeCopy}>
+          <FolderOpen size={16} strokeWidth={1.5} />{packOnly ? t.savePack : t.destination}
         </button>
       </div>
     {/if}
 
     {#if output}
       <section class="result stack" role="status">
-        <h3 id={`${id}-output`} tabindex="-1" class="actions font-semibold ok-text"><Check size={16} />{t.done}</h3>
+        <h3 id={`${id}-output`} tabindex="-1" class="actions font-semibold ok-text"><Check size={16} />{packOnly ? t.savedPack : t.done}</h3>
         <code class="location mono">{shownPath(output)}</code>
       </section>
     {/if}

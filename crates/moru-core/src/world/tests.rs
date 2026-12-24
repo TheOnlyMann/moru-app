@@ -13,7 +13,7 @@ use flate2::{
 use super::{
     FieldKind, WorldChange, copy_reviewed,
     nbt::{self, Tag},
-    scan, snapshot, verify,
+    pack, scan, scan_with_pack, snapshot, verify,
 };
 
 const TERRAIN: &str = "region/r.0.0.mca";
@@ -891,4 +891,599 @@ fn active_java_lock_blocks_scan_copy_and_model_rescan() {
     drop(child.stdin.take());
     assert!(child.wait().unwrap().success());
     assert!(fs::read_dir(&world.output).unwrap().next().is_none());
+}
+
+fn options(force: bool) -> Option<pack::Options> {
+    Some(pack::Options {
+        source: "en_us".into(),
+        target: "ko_kr".into(),
+        force,
+        dedup: pack::Dedup::None,
+        external: false,
+    })
+}
+
+fn resource_pack(world: &World) {
+    use crate::archive::{NewMember, write_zip};
+    let files = [
+        (
+            "pack.mcmeta",
+            r#"{"pack":{"pack_format":55,"description":"Original"}}"#,
+        ),
+        (
+            "assets/demo/lang/en_us.json",
+            r#"{"quest.direction.key":"Forward","unused":"Keep %s"}"#,
+        ),
+        (
+            "assets/demo/lang/ko_kr.json",
+            r#"{"unused":"이전 %s","other":"보존"}"#,
+        ),
+        ("assets/demo/textures/map.png", "texture bytes"),
+    ];
+    let members: Vec<_> = files
+        .iter()
+        .map(|(name, text)| NewMember {
+            name,
+            data: text.as_bytes(),
+            deflate: true,
+        })
+        .collect();
+    world.file("resources.zip", &write_zip(&members).unwrap());
+}
+
+fn member(root: &Path, path: &str) -> Vec<u8> {
+    crate::archive::Archive::open(&root.join("resources.zip"))
+        .unwrap()
+        .read(path)
+        .unwrap()
+        .unwrap()
+}
+
+#[test]
+fn empty_entity_regions_are_preserved_but_truncated_regions_fail() {
+    let world = World::sample();
+    world.file(ENTITY, &[]);
+    let reviewed = scan(&world.source).unwrap();
+    assert_eq!(reviewed.empty_entities, [ENTITY]);
+    let change = pick(&reviewed, "Exit", "Out");
+    let copy = copy_reviewed(&world.source, &reviewed.digest, &world.output, &[change]).unwrap();
+    assert_eq!(fs::metadata(copy.join(ENTITY)).unwrap().len(), 0);
+    world.file(ENTITY, &[1]);
+    assert!(scan(&world.source).is_err());
+    world.file(TERRAIN, &[]);
+    world.file(ENTITY, &[]);
+    assert!(scan(&world.source).is_err());
+}
+
+#[test]
+fn existing_pack_cross_checks_references_and_exports_only_the_pack() {
+    let world = World::sample();
+    assert!(
+        scan_with_pack(&world.source, options(false))
+            .unwrap_err()
+            .starts_with("world-pack-missing")
+    );
+    resource_pack(&world);
+    let original = fs::read(world.source.join("resources.zip")).unwrap();
+    let scan = scan_with_pack(&world.source, options(false)).unwrap();
+    let report = scan.pack.as_ref().unwrap();
+    assert_eq!(report.references["quest.direction.key"], 1);
+    assert!(report.missing.iter().any(|key| key == "sign.original"));
+    assert_eq!(scan.fields.len(), 2);
+    assert_eq!(report.extracted, 0);
+    let change = pick(&scan, "Forward", "앞으로");
+    let copy = pack::export(&world.source, &scan, &world.output, &[change]).unwrap();
+    assert_eq!(fs::read_dir(&copy).unwrap().count(), 1);
+    let target: serde_json::Value =
+        serde_json::from_slice(&member(&copy, "assets/demo/lang/ko_kr.json")).unwrap();
+    assert_eq!(
+        target,
+        serde_json::json!({"other":"보존","unused":"이전 %s","quest.direction.key":"앞으로"})
+    );
+    for name in [
+        "assets/demo/textures/map.png",
+        "pack.mcmeta",
+        "assets/demo/lang/en_us.json",
+    ] {
+        assert_eq!(member(&copy, name), member(&world.source, name));
+    }
+    assert_eq!(
+        original,
+        fs::read(world.source.join("resources.zip")).unwrap()
+    );
+}
+
+#[test]
+fn extraction_round_trips_new_and_merged_packs() {
+    const FUNCTION: &str = "datapacks/demo/data/demo/function/intro.mcfunction";
+    for existing in [false, true] {
+        let world = World::sample();
+        if existing {
+            resource_pack(&world);
+        }
+        world.file(FUNCTION, br#"execute as @a run tellraw @s [{"text":"Hello","bold":true},{"translate":"quest.direction.key"}]
+title @a subtitle {text:'Time!',color:'red'}
+say Do not change
+"#);
+        let original = fs::read(world.source.join(TERRAIN)).unwrap();
+        let scan = scan_with_pack(&world.source, options(true)).unwrap();
+        let report = scan.pack.as_ref().unwrap();
+        assert_eq!(report.existing, existing);
+        assert_eq!(report.references["quest.direction.key"], 2);
+        let mut changes = vec![pick(&scan, "Back", "뒤"), pick(&scan, "Hello", "안녕")];
+        if existing {
+            changes.push(pick(&scan, "Forward", "앞"));
+        }
+        let copy = pack::export(&world.source, &scan, &world.output, &changes).unwrap();
+        let checked = scan_with_pack(&copy, options(false)).unwrap();
+        let after = checked.pack.as_ref().unwrap();
+        assert_eq!(checked.fields.len(), scan.fields.len());
+        assert_eq!(after.references["quest.direction.key"], 2);
+        for field in &scan.fields {
+            if field.id.starts_with("moru.world.") {
+                assert_eq!(
+                    after.references.get(&field.id),
+                    Some(&1),
+                    "{}",
+                    field.source
+                );
+            }
+        }
+        let translated: serde_json::Value =
+            serde_json::from_slice(&member(&copy, "assets/moru_world/lang/ko_kr.json")).unwrap();
+        assert_eq!(translated[&changes[0].id], "뒤");
+        assert_eq!(translated[&changes[1].id], "안녕");
+        let command = fs::read_to_string(copy.join(FUNCTION)).unwrap();
+        assert!(
+            command.contains("execute as @a run tellraw @s")
+                && command.contains("\"bold\":true")
+                && command.contains("color:'red'")
+                && command.ends_with("say Do not change\n")
+        );
+        assert_eq!(fs::read(world.source.join(TERRAIN)).unwrap(), original);
+        if existing {
+            assert_eq!(
+                member(&copy, "pack.mcmeta"),
+                member(&world.source, "pack.mcmeta")
+            );
+            let ko: serde_json::Value =
+                serde_json::from_slice(&member(&copy, "assets/demo/lang/ko_kr.json")).unwrap();
+            assert_eq!(ko["quest.direction.key"], "앞");
+        } else {
+            let meta: serde_json::Value =
+                serde_json::from_slice(&member(&copy, "pack.mcmeta")).unwrap();
+            assert_eq!(meta["pack"]["pack_format"], 55);
+            assert!(!world.source.join("resources.zip").exists());
+        }
+    }
+}
+
+#[test]
+fn pack_rejects_stale_or_unknown_changes_and_unsafe_names() {
+    let world = World::sample();
+    resource_pack(&world);
+    let scan = scan_with_pack(&world.source, options(true)).unwrap();
+    let export = |change| pack::export(&world.source, &scan, &world.output, &[change]);
+    assert!(
+        export(WorldChange {
+            id: "invented".into(),
+            text: "new".into()
+        })
+        .is_err()
+    );
+    assert!(export(pick(&scan, "Keep %s", "no format")).is_err());
+    world.file("extra", b"changed");
+    assert!(
+        export(pick(&scan, "Forward", "Go"))
+            .unwrap_err()
+            .starts_with("world-changed")
+    );
+    assert_eq!(fs::read_dir(&world.output).unwrap().count(), 0);
+    let bad = crate::archive::NewMember {
+        name: "../other",
+        data: b"bad",
+        deflate: false,
+    };
+    world.file("resources.zip", &crate::archive::write_zip(&[bad]).unwrap());
+    assert!(scan_with_pack(&world.source, options(true)).is_err());
+}
+
+fn version(world: &World, data_version: i32) {
+    world.file(
+        "level.dat",
+        &gzip(&root(&compound(&[named(
+            10,
+            "Data",
+            compound(&[
+                named(3, "version", int(19133)),
+                named(3, "DataVersion", int(data_version)),
+            ]),
+        )]))),
+    );
+}
+
+#[test]
+fn pack_path_and_fallback_follow_the_save_version() {
+    const FILE: &str = "datapacks/demo/data/demo/functions/start.mcfunction";
+    for (v, modern, fallback) in [
+        (2566, false, false),
+        (3337, false, true),
+        (4786, true, true),
+        (5023, true, true),
+    ] {
+        let world = World::new();
+        version(&world, v);
+        world.file(FILE, br#"tellraw @a {"text":"Win 50%","bold":true}"#);
+        let scan = scan_with_pack(&world.source, options(true)).unwrap();
+        let out = pack::export(&world.source, &scan, &world.output, &[]).unwrap();
+        let pack = if modern {
+            "resourcepacks/resources.zip"
+        } else {
+            "resources.zip"
+        };
+        assert!(out.join(pack).is_file());
+        let text = fs::read_to_string(out.join(FILE)).unwrap();
+        let component: serde_json::Value =
+            serde_json::from_str(text.strip_prefix("tellraw @a ").unwrap()).unwrap();
+        assert_eq!(component["translate"], "moru.world.start.chat.1.1");
+        assert_eq!(component["bold"], true);
+        if fallback {
+            assert_eq!(component["fallback"], "Win 50%%");
+        } else {
+            assert!(component.get("fallback").is_none());
+        }
+        let again = scan_with_pack(&out, options(false)).unwrap();
+        assert_eq!(again.pack.unwrap().input.as_deref(), Some(pack));
+    }
+    let world = World::new();
+    version(&world, 2230);
+    assert!(
+        scan_with_pack(&world.source, options(true))
+            .unwrap_err()
+            .starts_with("world-pack-version")
+    );
+}
+
+#[test]
+fn external_pack_takes_precedence_and_must_not_change() {
+    let world = World::sample();
+    resource_pack(&world);
+    let zip = world.output.join("outside.zip");
+    fs::rename(world.source.join("resources.zip"), &zip).unwrap();
+    for embedded in [false, true] {
+        if embedded {
+            world.file("resources.zip", b"ignored");
+        }
+        let mut opts = options(true).unwrap();
+        opts.external = true;
+        let scan = super::scan_selected(&world.source, Some(opts), Some(zip.clone())).unwrap();
+        assert_eq!(
+            scan.pack.as_ref().unwrap().input.as_deref(),
+            Some("outside.zip")
+        );
+        let change = pick(&scan, "Forward", "앞");
+        if embedded {
+            fs::write(&zip, b"changed").unwrap();
+            assert!(
+                pack::export(&world.source, &scan, &world.output, &[change])
+                    .unwrap_err()
+                    .starts_with("world-changed")
+            );
+        } else {
+            let out = pack::export(&world.source, &scan, &world.output, &[change]).unwrap();
+            assert_eq!(
+                member(&out, "assets/demo/textures/map.png"),
+                b"texture bytes"
+            );
+            fs::rename(out, world.output.join("first")).unwrap();
+        }
+    }
+}
+
+#[test]
+fn dedup_preserves_sign_lines_and_function_context() {
+    let world = World::new();
+    world.file(TERRAIN, &anvil(&[(0, 2, &terrain("Go", "Go", "West"))]));
+    world.file(
+        "datapacks/test/data/demo/function/start.mcfunction",
+        b"schedule function demo:scene/intro 5s",
+    );
+    world.file(
+        "datapacks/test/data/demo/function/scene/intro.mcfunction",
+        br#"tellraw @a "Go"
+tellraw @a "Go"
+title @a subtitle "Go""#,
+    );
+    for (mode, unique) in [
+        (pack::Dedup::Global, 1),
+        (pack::Dedup::Context, 3),
+        (pack::Dedup::None, 5),
+    ] {
+        let mut opts = options(true).unwrap();
+        opts.dedup = mode;
+        let scan = scan_with_pack(&world.source, Some(opts)).unwrap();
+        let report = scan.pack.as_ref().unwrap();
+        let go: Vec<_> = scan
+            .fields
+            .iter()
+            .filter(|field| field.source == "Go")
+            .collect();
+        assert_eq!(go.len(), unique);
+        assert_eq!(
+            go.iter()
+                .map(|field| report.references[&field.id])
+                .sum::<usize>(),
+            5
+        );
+        if mode == pack::Dedup::Context {
+            let sign = &report.contexts["moru.world.sign.1.1"];
+            assert!(sign[0].contains("(3, 73, 9) front #1"));
+            assert!(sign[1].contains("front #2"));
+            let chat = &report.contexts["moru.world.scene.chat.1.1"];
+            assert!(chat[0].contains("demo:scene/intro:1 called by demo:start after 5s"));
+        }
+    }
+}
+
+fn datapack_zip(files: &[(&str, &str)]) -> Vec<u8> {
+    use crate::archive::{NewMember, write_zip};
+    let mut members = vec![NewMember {
+        name: "pack.mcmeta",
+        data: br#"{"pack":{"pack_format":71,"description":"Test"}}"#,
+        deflate: true,
+    }];
+    members.extend(files.iter().map(|(name, text)| NewMember {
+        name,
+        data: text.as_bytes(),
+        deflate: true,
+    }));
+    write_zip(&members).unwrap()
+}
+
+#[test]
+fn zipped_functions_preserve_macros_assets_and_existing_keys() {
+    const FILE: &str = "datapacks/dialogue.zip";
+    const INTRO: &str = "data/demo/function/scene/intro.mcfunction";
+    let world = World::new();
+    resource_pack(&world);
+    let macro_line = r#"$execute as $(player) run tellraw @s {"text":"Welcome, $(name)! $(points) points, 50% done.","bold":true,"click_event":{"action":"run_command","command":"/say $(name)"}}"#;
+    let other = "$tellraw @s $(whole_component)\r\n$tellraw @a {\"text\":\"$(only)\"}\r\n$tellraw @s {\"translate\":\"dynamic.$(key)\"}\r\n";
+    let src = format!(
+        "\u{feff}# intro\r\n  {macro_line}\r\n{other}tellraw @a {{\"translate\":\"quest.direction.key\"}}\r\n"
+    );
+    let zip = datapack_zip(&[
+        (INTRO, &src),
+        ("data/demo/other.txt", "unchanged"),
+        (
+            "data/demo/function/logic.mcfunction",
+            "scoreboard players add @s score 1",
+        ),
+    ]);
+    world.file(FILE, &zip);
+    world.file(
+        "datapacks/start/data/demo/function/start.mcfunction",
+        b"function demo:scene/intro with storage demo:session",
+    );
+    let normal = scan_with_pack(&world.source, options(false)).unwrap();
+    let report = normal.pack.unwrap();
+    assert_eq!(report.references["quest.direction.key"], 1);
+    assert!(report.missing.is_empty());
+    assert_eq!(report.extracted, 0);
+    let scan = scan_with_pack(&world.source, options(true)).unwrap();
+    let source = "Welcome, %1$s! %2$s points, 50%% done.";
+    let change = pick(&scan, source, "환영합니다, %1$s! %2$s 포인트, 50%% 완료.");
+    let key = change.id.clone();
+    let report = scan.pack.as_ref().unwrap();
+    assert_eq!(report.extracted, 1);
+    assert!(report.contexts[&key][0].contains("demo:scene/intro:2 called by demo:start"));
+    assert!(
+        pack::export(
+            &world.source,
+            &scan,
+            &world.output,
+            &[pick(&scan, source, "변수 누락")]
+        )
+        .is_err()
+    );
+    let copy = pack::export(&world.source, &scan, &world.output, &[change]).unwrap();
+    assert_eq!(fs::read(world.source.join(FILE)).unwrap(), zip);
+    let mut archive = crate::archive::Archive::open(&copy.join(FILE)).unwrap();
+    let rewritten = String::from_utf8(archive.read(INTRO).unwrap().unwrap()).unwrap();
+    assert!(rewritten.starts_with("\u{feff}# intro\r\n  $execute as $(player) run tellraw @s "));
+    assert!(rewritten.contains(other));
+    let row = rewritten
+        .lines()
+        .nth(1)
+        .unwrap()
+        .split_once("tellraw @s ")
+        .unwrap()
+        .1;
+    let json: serde_json::Value = serde_json::from_str(row).unwrap();
+    assert_eq!(json["translate"], key);
+    assert_eq!(json["fallback"], source);
+    assert_eq!(json["with"], serde_json::json!(["$(name)", "$(points)"]));
+    assert_eq!(json["bold"], true);
+    assert_eq!(json["click_event"]["command"], "/say $(name)");
+    for name in [
+        "pack.mcmeta",
+        "data/demo/other.txt",
+        "data/demo/function/logic.mcfunction",
+    ] {
+        let mut original = crate::archive::Archive::from_bytes(zip.clone()).unwrap();
+        assert_eq!(archive.read(name).unwrap(), original.read(name).unwrap());
+    }
+    let again = scan_with_pack(&copy, options(true)).unwrap();
+    assert_eq!(again.pack.as_ref().unwrap().extracted, 0);
+    assert_eq!(again.pack.unwrap().references[&key], 1);
+}
+
+#[test]
+fn command_blocks_expose_only_visible_arguments_and_keep_their_locations() {
+    let world = World::new();
+    let command = |text: &str| {
+        compound(&[
+            named(8, "id", string("minecraft:command_block")),
+            named(3, "x", int(7)),
+            named(3, "y", int(63)),
+            named(3, "z", int(-4)),
+            named(8, "Command", string(text)),
+            named(8, "LastOutput", string("Private output")),
+            named(1, "auto", vec![1]),
+        ])
+    };
+    let block = r#"/minecraft:execute if score @s gate matches 1 run minecraft:title @a subtitle {"text":"Gate opened","color":"green"}"#;
+    let control = r#"data modify storage demo:quest x set value "tellraw @a secret""#;
+    let refs = r#"tellraw @a {"translate":"quest.direction.key"}"#;
+    let chunk = root(&compound(&[named(
+        9,
+        "block_entities",
+        list(
+            10,
+            &[
+                command(block),
+                command(control),
+                command(refs),
+                command("function demo:start"),
+            ],
+        ),
+    )]));
+    world.file(TERRAIN, &anvil(&[(0, 2, &chunk)]));
+    world.file(
+        "datapacks/test/data/demo/function/start.mcfunction",
+        br#"$title @a actionbar "Next: $(area)""#,
+    );
+    resource_pack(&world);
+    assert!(scan(&world.source).unwrap().fields.is_empty());
+    let normal = scan_with_pack(&world.source, options(false)).unwrap();
+    assert_eq!(normal.pack.unwrap().references["quest.direction.key"], 1);
+    let scan = scan_with_pack(&world.source, options(true)).unwrap();
+    let report = scan.pack.as_ref().unwrap();
+    assert_eq!(report.extracted, 2);
+    let change = pick(&scan, "Gate opened", "문 열림");
+    let key = change.id.clone();
+    assert!(report.contexts[&key][0].contains("command_block minecraft:overworld (7, 63, -4)"));
+    let action = pick(&scan, "Next: %1$s", "다음: %1$s");
+    assert!(report.contexts[&action.id][0].contains("called by command_block"));
+    let copy = pack::export(&world.source, &scan, &world.output, &[change, action]).unwrap();
+    let (_, data) = payload(&fs::read(copy.join(TERRAIN)).unwrap(), 0);
+    let blocks = Tag::root(&data).unwrap().get(b"block_entities").unwrap();
+    let first = blocks.list().next().unwrap();
+    let cmd = first.get(b"Command").unwrap().string().unwrap();
+    assert!(cmd.starts_with(block.split_once('{').unwrap().0));
+    assert!(cmd.contains("\"color\":\"green\""));
+    assert_eq!(
+        first.get(b"LastOutput").unwrap().string().unwrap(),
+        "Private output"
+    );
+    assert_eq!(
+        blocks
+            .list()
+            .nth(1)
+            .unwrap()
+            .get(b"Command")
+            .unwrap()
+            .string()
+            .unwrap(),
+        control
+    );
+    assert_eq!(
+        blocks
+            .list()
+            .nth(2)
+            .unwrap()
+            .get(b"Command")
+            .unwrap()
+            .string()
+            .unwrap(),
+        refs
+    );
+    assert_eq!(
+        scan_with_pack(&copy, options(false))
+            .unwrap()
+            .pack
+            .unwrap()
+            .references[&key],
+        1
+    );
+}
+
+#[test]
+fn reject_unsafe_or_oversized_datapack_entries_before_export() {
+    let world = World::new();
+    let path = "datapacks/bad.zip";
+    world.file(path, &datapack_zip(&[("../outside", "ignored")]));
+    assert!(scan_with_pack(&world.source, options(true)).is_err());
+    world.file(
+        path,
+        &datapack_zip(&[(
+            "data/demo/functions/x.mcfunction",
+            &"x".repeat(4 * 1024 * 1024 + 1),
+        )]),
+    );
+    assert!(
+        scan_with_pack(&world.source, options(true))
+            .unwrap_err()
+            .contains("world-limit")
+    );
+    assert_eq!(fs::read_dir(&world.output).unwrap().count(), 0);
+}
+
+#[test]
+fn macros_and_identical_plain_text_stay_distinct_across_global_dedup() {
+    let world = World::new();
+    let path = "datapacks/data/data/demo/function/intro.mcfunction";
+    let lines = r#"$tellraw @a {text:'Hello $(name)',color:'blue'}
+tellraw @a {"text":"Hello $(name)"}
+$tellraw $(player) {"text":"Ready?"}
+$tellraw @a {"text":"$(name)"}
+$tellraw @a {"text":$(dynamic)}
+say Test
+"#;
+    world.file(path, lines.as_bytes());
+    let mut opts = options(true).unwrap();
+    opts.dedup = pack::Dedup::Global;
+    let scan = scan_with_pack(&world.source, Some(opts)).unwrap();
+    assert_eq!(scan.fields.len(), 3);
+    let variable = pick(&scan, "Hello %1$s", "안녕 %1$s");
+    let plain = pick(&scan, "Hello $(name)", "안녕 $(name)");
+    assert_ne!(variable.id, plain.id);
+    assert!(scan.pack.as_ref().unwrap().contexts[&variable.id][0].contains("demo:intro:1"));
+    let out = pack::export(&world.source, &scan, &world.output, &[]).unwrap();
+    let result = fs::read_to_string(out.join(path)).unwrap();
+    assert!(result.contains(r#""with":['$(name)'],color:'blue'"#));
+    assert!(result.contains("$tellraw $(player) {\"translate\":"));
+    assert!(result.ends_with(&lines[lines.find("$tellraw @a {\"text\":\"$(name)\"}").unwrap()..]));
+    assert_eq!(
+        scan_with_pack(&out, options(true))
+            .unwrap()
+            .pack
+            .unwrap()
+            .extracted,
+        0
+    );
+}
+
+#[test]
+fn pack_key_order_does_not_depend_on_zip_member_order() {
+    let files = [
+        (
+            "data/demo/function/intro/z.mcfunction",
+            r#"tellraw @a "Last""#,
+        ),
+        (
+            "data/demo/function/intro/a.mcfunction",
+            r#"tellraw @a "First""#,
+        ),
+    ];
+    let loose = World::new();
+    let zipped = World::new();
+    for (name, text) in files {
+        loose.file(&format!("datapacks/demo/{name}"), text.as_bytes());
+    }
+    zipped.file("datapacks/demo.zip", &datapack_zip(&files));
+    let scan = |world: &World| scan_with_pack(&world.source, options(true)).unwrap();
+    let a = scan(&loose);
+    let b = scan(&zipped);
+    assert_eq!(pick(&a, "First", "").id, pick(&b, "First", "").id);
+    assert_eq!(a.pack.unwrap().contexts, b.pack.unwrap().contexts);
 }

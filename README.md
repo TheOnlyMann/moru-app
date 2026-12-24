@@ -185,8 +185,22 @@ moru.gg, whose mod page shows the count.
 
 ### World and picture tools
 
-- `/world`: choose a closed Java save or an extracted backup, review sign faces, lectern pages, display entities and framed
-  item names, and write only the selected changes into a **new** copy of the save.
+- Open a closed Java save or an extracted backup with `/world`. Turn off **Translate resource pack** to review signs,
+  lectern books, displays and framed items directly and write selected edits into a new copy.
+  - Resource pack translation supports Java 1.16 and later. It prefers `resourcepacks/resources.zip` from 26.1 onward
+    and `resources.zip` on older versions. To override either, enable **Prefer an external ZIP** and select it after the save.
+  - By default, translate only the source locale JSON in the pack. Review reference counts and missing keys, then save
+    `resources.zip` in a new folder. Keys with no known references can still be used elsewhere.
+  - **Force Extraction** replaces supported literals in a copy with language keys and merges them into the selected pack
+    or creates a new one. Export with no translations selected to get a source pack for manual editing.
+    Java 1.19.4 and later also get source text as `fallback`.
+  - `context` shares identical text by scene and role, `global` shares across the save and `none` keeps each occurrence
+    separate. For example, `moru.world.sign.1.2` identifies line two on the first sign face. Existing keys stay intact.
+  - Model requests include location and function caller hints when available. Single-line `tellraw`, `title` and `bossbar`
+    components are supported in loose and zipped datapack functions and command blocks. A function macro such as
+    `"Hello, $(name)!"` becomes `"Hello, %1$s!"` with the variable kept in the command's `with` list.
+    Whole components built at runtime, continued commands and `say` stay unchanged.
+    Check the copy in-game for layout and progression.
 - `/pictures` (beta): choose a static PNG, set text boxes by hand or let a vision model read them in one call, and save the
   result as a separate ZIP to enable above the original resource pack. Masked redraw is a separate, confirmed step. Both keep
   the original size and every pixel outside the chosen regions.

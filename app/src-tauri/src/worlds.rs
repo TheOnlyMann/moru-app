@@ -1,7 +1,7 @@
 //! Standalone world-copy IPC: separate selection, consent and output; no job,
 //! translation memory, moru.gg account, telemetry, or publication payload.
 
-use std::{path::PathBuf, sync::Arc};
+use std::{collections::BTreeMap, path::PathBuf, sync::Arc};
 
 use moru_core::{
     glossary::store::is_locale,
@@ -47,13 +47,35 @@ struct Line<'a> {
     kind: FieldKind,
     max_characters: usize,
     max_lines: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    context: Option<&'a [String]>,
 }
 
 impl Workbench {
-    pub async fn world_scan(&self) -> Result<Option<Arc<WorldScan>>, String> {
+    pub async fn world_scan(
+        &self,
+        pack: Option<world::pack::Options>,
+    ) -> Result<Option<Arc<WorldScan>>, String> {
         let _lease = self.lease("world-copy", None)?;
         let Some(path) = self.pick(FolderPurpose::World).await? else {
             return Ok(None);
+        };
+        let external = if pack.as_ref().is_some_and(|o| o.external) {
+            let title = Lang::of(&self.settings().ui_locale).pick([
+                "월드 리소스팩 ZIP 선택",
+                "Choose resource pack ZIP",
+                "リソースパック ZIP を選択",
+                "选择资源包 ZIP",
+            ]);
+            let Some(file) = self
+                .pick_tool(crate::ToolPickKind::File, title.to_owned())
+                .await?
+            else {
+                return Ok(None);
+            };
+            Some(file)
+        } else {
+            None
         };
         let this = self.clone();
         blocking(move || {
@@ -63,7 +85,7 @@ impl Workbench {
             {
                 return Err("The QA host can only scan its configured fixture.".into());
             }
-            let scan = Arc::new(world::scan(&path)?);
+            let scan = Arc::new(world::scan_selected(&path, pack, external)?);
             *lock(&this.0.world_source) = Some(WorldSelection {
                 path,
                 scan: Arc::clone(&scan),
@@ -88,6 +110,10 @@ impl Workbench {
             || !is_locale(&source)
             || !is_locale(&target)
             || source == target
+            || scan
+                .pack
+                .as_ref()
+                .is_some_and(|pack| pack.options.source != source || pack.options.target != target)
         {
             return Err("world-pair: Choose two different Minecraft language codes.".into());
         }
@@ -102,14 +128,30 @@ impl Workbench {
         }
         let resolved = self.resolve_model(&model)?;
         let system = instructions(&source, &target);
-        let batches = batches(&scan.fields)?;
+        let batches = batches(&scan.fields, scan.pack.as_ref().map(|p| &p.contexts))?;
         if !is_local_provider(&resolved.provider) {
-            let (title, message) = consent(&settings.ui_locale, &resolved, &system, &batches);
+            let (title, mut message) = consent(&settings.ui_locale, &resolved, &system, &batches);
+            if scan.pack.is_some() {
+                message.push_str(Lang::of(&settings.ui_locale).pick([
+                    "\n문구와 함께 위치 좌표, 함수 이름과 호출 관계를 보냅니다.",
+                    "\nIncludes coordinates, function names and caller context when available.",
+                    "\n位置座標、関数名と呼び出し情報も送信します。",
+                    "\n还将发送坐标、函数名及调用关系。",
+                ]));
+            }
             self.approve(title, message).await?;
         }
         // The exact reviewed source must still be closed and unchanged after
         // the native prompt. Don't hold the source lock during network calls.
-        blocking(move || world::verify(&path, &digest)).await?;
+        let selected = Arc::clone(&scan);
+        blocking(move || {
+            world::verify(&path, &digest)?;
+            if let Some(pack) = &selected.pack {
+                pack.verify_input()?;
+            }
+            Ok(())
+        })
+        .await?;
         let client = self.load_model(&model).await?;
         Ok(translate(&client, system, batches, &model).await)
     }
@@ -120,13 +162,17 @@ impl Workbench {
         changes: Vec<WorldChange>,
     ) -> Result<Option<String>, String> {
         let _lease = self.lease("world-copy", None)?;
-        let WorldSelection { path, .. } = self.world_selection(&digest)?;
+        let WorldSelection { path, scan } = self.world_selection(&digest)?;
         let Some(parent) = self.pick(FolderPurpose::Export).await? else {
             return Ok(None);
         };
         blocking(move || {
-            world::copy_reviewed(&path, &digest, &parent, &changes)
-                .map(|output| Some(path_text(&output)))
+            let output = if scan.pack.is_some() {
+                world::pack::export(&path, &scan, &parent, &changes)?
+            } else {
+                world::copy_reviewed(&path, &digest, &parent, &changes)?
+            };
+            Ok(Some(path_text(&output)))
         })
         .await
     }
@@ -197,6 +243,7 @@ fn instructions(source: &str, target: &str) -> String {
          Return exactly a JSON array of translated strings in the same order, with no commentary. \
          Each row is a literal fragment of one field, never a whole document; preserve placeholders, format codes, and intended spacing. \
          Respect each character and line limit. A normal sign line has only 90 pixels; a hanging sign only 60. Use very short sign wording. \
+         Use context (location, sign side, function and caller) to disambiguate text. Never translate context itself. \
          Do not add formatting, commands, links, actions, or translation keys."
     )
 }
@@ -251,10 +298,16 @@ async fn translate(
     result
 }
 
-fn batches(mut fields: &[WorldField]) -> Result<Vec<Batch<'_>>, String> {
+fn batches<'a>(
+    mut fields: &'a [WorldField],
+    hints: Option<&BTreeMap<String, Vec<String>>>,
+) -> Result<Vec<Batch<'a>>, String> {
+    let context = |field: &WorldField| hints?.get(&field.id).map(Vec::as_slice);
     let mut batches = Vec::new();
     while !fields.is_empty() {
-        let (batch, rest) = fields.split_at(batch_size(fields));
+        let (batch, rest) = fields.split_at(batch_size(fields, |f| {
+            context(f).map_or(0, |hints| hints.iter().map(String::len).sum())
+        }));
         fields = rest;
         let lines: Vec<_> = batch
             .iter()
@@ -263,6 +316,7 @@ fn batches(mut fields: &[WorldField]) -> Result<Vec<Batch<'_>>, String> {
                 kind: field.kind,
                 max_characters: field.kind.max_units(),
                 max_lines: field.kind.max_lines(),
+                context: context(field),
             })
             .collect();
         let user = serde_json::to_string(&lines).map_err(detail)?;
@@ -276,13 +330,13 @@ fn batches(mut fields: &[WorldField]) -> Result<Vec<Batch<'_>>, String> {
     Ok(batches)
 }
 
-fn batch_size(fields: &[WorldField]) -> usize {
+fn batch_size(fields: &[WorldField], context_bytes: impl Fn(&WorldField) -> usize) -> usize {
     let mut bytes = 0;
     fields
         .iter()
         .take(MAX_BATCH_FIELDS)
         .take_while(|field| {
-            bytes += field.source.len();
+            bytes += field.source.len() + context_bytes(field);
             bytes <= MAX_BATCH_BYTES
         })
         .count()
@@ -300,4 +354,29 @@ fn answer(text: &str, expected: usize) -> Option<Vec<String>> {
         .unwrap_or(text);
     let decoded: Vec<String> = serde_json::from_str(text).ok()?;
     (decoded.len() == expected).then_some(decoded)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn model_sees_only_text_and_reviewed_context() {
+        let fields = [WorldField {
+            id: "internal-key".into(),
+            kind: FieldKind::Sign,
+            part: Some(1),
+            source: "Enter".into(),
+        }];
+        let hints = BTreeMap::from([(
+            "internal-key".into(),
+            vec!["sign (1, 2, 3)".into(), "called by demo:start".into()],
+        )]);
+        let packed = batches(&fields, Some(&hints)).unwrap();
+        let request: &str = &packed[0].user;
+        let line: serde_json::Value = serde_json::from_str(request).unwrap();
+        assert_eq!(line[0]["context"], serde_json::json!(hints["internal-key"]));
+        assert!(!request.contains("internal-key"));
+        assert!(!batches(&fields, None).unwrap()[0].user.contains("context"));
+    }
 }

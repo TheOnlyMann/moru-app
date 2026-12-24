@@ -1,6 +1,6 @@
 import type { Locale } from './ipc';
 
-export type WorldKind = 'sign' | 'hanging_sign' | 'book_page' | 'display_text' | 'item_name' | 'item_lore';
+export type WorldKind = 'sign' | 'hanging_sign' | 'book_page' | 'display_text' | 'item_name' | 'item_lore' | 'language';
 export type WorldField = { id: string; kind: WorldKind; part: number | null; source: string };
 export type WorldScan = {
   world: string;
@@ -9,14 +9,50 @@ export type WorldScan = {
   chunks: number;
   unsupported: { compression: number; external: boolean; count: number }[];
   fields: WorldField[];
+  empty_entities: string[];
+  pack: {
+    options: { source: string; target: string; force: boolean };
+    existing: boolean;
+    input: string | null;
+    destination: string;
+    fallback: boolean;
+    contexts: Record<string, string[]>;
+    references: Record<string, number>;
+    missing: string[];
+    extracted: number;
+  } | null;
 };
 export type WorldChange = { id: string; text: string };
 export type WorldProposal = { changes: WorldChange[]; provider_error: string | null };
 
 const index = { ko: 0, en: 1, ja: 2, 'zh-CN': 3 } as const;
 const words = {
+  externalPack: ['외부 ZIP 우선 사용 (선택 사항)', 'Prefer an external ZIP (optional)', '外部 ZIP を優先（任意）', '优先使用外部 ZIP（可选）'],
+  chooseZip: ['월드 폴더를 고른 다음 팩 ZIP을 선택하세요.', 'Choose the pack ZIP after selecting the world folder.', 'ワールドの次にパック ZIP を選択します。', '选择世界后再选择资源包 ZIP。'],
+  dedup: ['동일 원문 처리', 'Duplicate text', '同じ原文の処理', '重复文本'],
+  global: ['전체 공유', 'Share globally', 'すべて共有', '全局共享'],
+  context: ['같은 문맥에서 공유', 'Share by context', '同じ文脈で共有', '按上下文共享'],
+  none: ['각각 분리', 'Keep separate', '個別に翻訳', '分别翻译'],
+  packPrivacy: ['모델에 문구, 위치 좌표, 함수 이름과 호출 관계를 보내요. 보낼 권한을 확인해 주세요.', 'The model receives text, coordinates, function names and callers. Confirm you have permission to send them.', 'テキスト・座標・関数名・呼び出し関係をモデルへ送信します。権限を確認してください。', '将向模型发送文本、坐标、函数名和调用关系。请确认有权发送。'],
+  packLocal: ['원본 월드와 ZIP은 그대로 둬요. 파일 전체는 모델에 보내지 않아요.', 'The original save and ZIP stay intact. Whole files are never sent to a model.', '元のワールドと ZIP は変更せず、ファイル全体はモデルに送信しません。', '保留原始世界和 ZIP，不向模型发送整个文件。'],
+  packReview: ['팩에 적용할 번역을 골라 주세요.', 'Choose translations for the pack.', 'パックに適用する翻訳を選んでください。', '请选择要应用到资源包的译文。'],
+  pack: ['리소스팩 번역', 'Translate resource pack', 'リソースパックを翻訳', '翻译资源包'],
+  packOnly: ['월드와 키를 대조하고 resources.zip만 새 폴더에 저장해요.', 'Check world references and save only resources.zip in a new folder.', 'ワールドのキーを照合し、新しいフォルダーに resources.zip のみ保存します。', '核对世界引用，仅在新文件夹中保存 resources.zip。'],
+  extract: ['월드 사본에 새 키를 넣고 기존 팩과 합쳐요. 선택하지 않은 문구도 원문으로 팩에 들어가요.', 'Create a world copy with new keys and merge its pack. Unselected literals keep their source text in the pack.', 'コピーにキーを追加してパックを統合します。未選択の文は原文で収録します。', '在世界副本中添加键并合并资源包。未选的文本保留原文。'],
+  language: ['언어 키', 'Language key', '言語キー', '语言键'],
+  references: ['확인된 참조', 'Verified references', '確認した参照', '已确认的引用'],
+  extracted: ['새로 추출한 키', 'Extracted keys', '抽出したキー', '提取的键'],
+  missing: ['원문 파일에 없는 참조', 'References absent from source locale', '原文にない参照', '源语言中缺少的引用'],
+  emptyRegions: ['건너뛴 빈 엔티티 리전', 'Empty entity regions skipped', 'スキップした空のエンティティリージョン', '跳过的空实体区域'],
+  savePack: ['출력 폴더 고르고 팩 저장', 'Choose output folder and save pack', '保存先を選んでパックを保存', '选择输出文件夹并保存资源包'],
+  savedPack: ['리소스팩을 저장했어요.', 'Resource pack saved.', 'リソースパックを保存しました。', '资源包已保存。'],
+  savingPack: ['리소스팩 저장 중', 'Saving resource pack', 'リソースパックを保存中', '正在保存资源包'],
+  'world-pack-missing': ['resources.zip이 없어요. Force Extraction을 켜고 다시 열어 주세요.', 'No resources.zip. Enable Force Extraction and reopen the world.', 'resources.zip がありません。Force Extraction を有効にして開き直してください。', '找不到 resources.zip。请启用 Force Extraction 并重新打开。'],
+  'world-pack-version': ['Java 1.16 이상 월드를 선택해 주세요.', 'Choose a Java 1.16 or newer world.', 'Java 1.16 以降のワールドを選んでください。', '请选择 Java 1.16 或更新版本的世界。'],
+  'world-pack-invalid': ['팩 형식과 중복 키를 확인해 주세요.', 'Check the pack format and conflicting keys.', 'パックの形式とキーの重複を確認してください。', '请检查资源包格式和冲突的键。'],
   choose: ['월드 폴더 고르기', 'Choose world folder', 'ワールドフォルダーを選択', '选择世界文件夹'],
   closed: ['마인크래프트에서 닫은 Java 월드 폴더를 골라 주세요.', 'Close the Java world in Minecraft before selecting its folder.', 'Minecraft で閉じた Java 版ワールドのフォルダーを選んでください。', '请先在 Minecraft 中关闭 Java 版世界，再选择其文件夹。'],
+  commands: ['명령 블록 · 데이터팩 함수와 매크로 (폴더 및 ZIP)', 'Command blocks · datapack functions and macros (folder or ZIP)', 'コマンドブロック・データパックの関数とマクロ（フォルダー・ZIP）', '命令方块 · 数据包函数和宏（文件夹或 ZIP）'],
   scope: ['표지판 · 독서대의 책 · 디스플레이와 액자', 'Signs · lectern books · displays and item frames', '看板・書見台の本・ディスプレイと額縁', '告示牌 · 讲台书籍 · 展示实体和物品展示框'],
   local: ['원본은 그대로 두고 복사본만 저장해요. 월드 파일은 업로드하지 않아요.', 'Only the copy is edited. World files are never uploaded.', '変更するのはコピーだけです。ワールドのファイルはアップロードしません。', '只修改副本，不上传世界文件。'],
   scan: ['월드 읽는 중', 'Reading world', 'ワールドを読み込み中', '正在读取世界'],
@@ -58,5 +94,5 @@ export function worldText(locale: Locale) {
 }
 
 export const maxUnits: Record<WorldKind, number> = {
-  sign: 90, hanging_sign: 60, book_page: 1024, display_text: 2048, item_name: 256, item_lore: 256,
+  sign: 90, hanging_sign: 60, book_page: 1024, display_text: 2048, item_name: 256, item_lore: 256, language: 8192,
 };
