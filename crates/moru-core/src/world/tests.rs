@@ -1487,3 +1487,329 @@ fn pack_key_order_does_not_depend_on_zip_member_order() {
     assert_eq!(pick(&a, "First", "").id, pick(&b, "First", "").id);
     assert_eq!(a.pack.unwrap().contexts, b.pack.unwrap().contexts);
 }
+
+#[test]
+fn placed_signs_clicks_and_summons_round_trip_without_editing_command_data() {
+    let world = World::new();
+    const FILE: &str = "datapacks/demo/data/demo/function/signs/step copy.mcfunction";
+    let commands = r##"execute as @a[tag=guide] run setblock 3 73 9 minecraft:warped_wall_hanging_sign[facing=east]{front_text:{messages:["",["",{text:"  LEVEL 1   ",color:"yellow"}],"",""]},back_text:{messages:["1","", "",""]}} replace
+summon minecraft:text_display ~ ~1 ~ {text:{text:"Taxi",click_event:{action:"run_command",command:'/tellraw @s {text:"Click here",click_event:{action:"open_url",url:"https://example.org"}}'}},Tags:["Taxi"]}
+summon villager 1.5 10 -4 {CustomName:"Bob",Tags:["Bob"],NoAI:1b}
+tellraw @s {"text":"0"}
+title @a subtitle {"text":"Train departs"}
+title @a title {"text":"Platform 2"}
+title @p subtitle {"text":"Other"}
+title @a title {"text":"Platform 2"}
+title @a subtitle {"text":"Train delayed"}
+setblock 4 73 9 oak_hanging_sign{front_text:{messages:["","  LEVEL 1   ","",""]}}
+setblock 3 73 9 chest{Items:[{text:"Private"}]}
+execute if entity @e[nbt={CustomName:"Bob"}] run say Nothing
+"##;
+    world.file(FILE, commands.as_bytes());
+    world.file(
+        TERRAIN,
+        &anvil(&[(0, 2, &terrain("Start", "LEVEL 1", "West"))]),
+    );
+    let mut opts = options(true).unwrap();
+    opts.dedup = pack::Dedup::Context;
+    let scan = scan_with_pack(&world.source, Some(opts)).unwrap();
+    let report = scan.pack.as_ref().unwrap();
+    let check = |text: &str| {
+        let field = scan
+            .fields
+            .iter()
+            .find(|f| f.source == text)
+            .unwrap_or_else(|| panic!("missing: {text}"));
+        &report.contexts[&field.id][0]
+    };
+    assert!(check("  LEVEL 1   ").contains("(3, 73, 9) front #2"));
+    assert!(check("  LEVEL 1   ").contains("LEVEL 1"));
+    assert!(check("1").contains("back #1"));
+    assert!(check("Taxi").contains("(~, ~1, ~)"));
+    assert!(check("Click here").contains("click"));
+    assert!(check("Bob").contains("(1.5, 10, -4)"));
+    assert!(check("Platform 2").contains("Train departs"));
+    assert!(check("Train departs").contains("Platform 2"));
+    assert!(!check("Other").contains("Platform 2"));
+    let title = &report.contexts[&pick(&scan, "Platform 2", "").id];
+    assert_eq!(title.len(), 2);
+    assert!(title[1].contains("Train delayed"));
+    let signs = &report.contexts[&pick(&scan, "  LEVEL 1   ", "").id];
+    assert_eq!(signs.len(), 2);
+    assert!(!signs[1].contains("same sign coordinates"));
+    assert!(
+        !scan
+            .fields
+            .iter()
+            .any(|f| matches!(f.source.as_str(), "Private" | "Nothing"))
+    );
+    assert!(scan.fields.iter().any(|f| f.source == "0"));
+    let copy = pack::export(
+        &world.source,
+        &scan,
+        &world.output,
+        &[pick(&scan, "Taxi", "택시")],
+    )
+    .unwrap();
+    let after = fs::read_to_string(copy.join(FILE)).unwrap();
+    for untouched in [
+        "@a[tag=guide]",
+        "https://example.org",
+        "Tags:[\"Bob\"]",
+        "NoAI:1b",
+        "CustomName:\"Bob\"}]",
+        "chest{Items:[{text:\"Private\"}]}",
+    ] {
+        assert!(after.contains(untouched), "{untouched}");
+    }
+    let checked = scan_with_pack(&copy, options(false)).unwrap();
+    let rescanned = checked.pack.unwrap();
+    assert_eq!(rescanned.references, report.references);
+    assert_eq!(rescanned.contexts, report.contexts);
+    assert_eq!(
+        fs::read_to_string(world.source.join(FILE)).unwrap(),
+        commands
+    );
+}
+
+#[test]
+fn native_click_book_title_and_entity_name_stay_out_of_direct_editing() {
+    let world = World::new();
+    let command = r##"/tellraw @s {text:"Channel",click_event:{action:"open_url",url:"https://example.org"}}"##;
+    let sign = compound(&[
+        named(8, "id", string("minecraft:sign")),
+        named(
+            10,
+            "front_text",
+            compound(&[named(
+                9,
+                "messages",
+                list(
+                    10,
+                    &[compound(&[named(
+                        9,
+                        "extra",
+                        list(
+                            10,
+                            &[
+                                compound(&[
+                                    named(8, "text", string("Link")),
+                                    named(
+                                        10,
+                                        "click_event",
+                                        compound(&[
+                                            named(8, "action", string("run_command")),
+                                            named(8, "command", string(command)),
+                                        ]),
+                                    ),
+                                ]),
+                                compound(&[named(8, "text", string("End"))]),
+                            ],
+                        ),
+                    )])],
+                ),
+            )]),
+        ),
+    ]);
+    let lectern = compound(&[
+        named(8, "id", string("minecraft:lectern")),
+        named(
+            10,
+            "Book",
+            compound(&[
+                named(8, "id", string("minecraft:written_book")),
+                named(
+                    10,
+                    "components",
+                    compound(&[named(
+                        10,
+                        "minecraft:written_book_content",
+                        compound(&[
+                            named(10, "title", compound(&[named(8, "raw", string("Journal"))])),
+                            named(8, "author", string("Private author")),
+                        ]),
+                    )]),
+                ),
+            ]),
+        ),
+    ]);
+    let mob = compound(&[
+        named(8, "id", string("minecraft:villager")),
+        named(8, "CustomName", string("Alice")),
+    ]);
+    let chunk = root(&compound(&[
+        named(9, "block_entities", list(10, &[sign, lectern])),
+        named(9, "Entities", list(10, &[mob])),
+    ]));
+    world.file(TERRAIN, &anvil(&[(0, 2, &chunk)]));
+    let direct = scan(&world.source).unwrap();
+    assert!(
+        direct
+            .fields
+            .iter()
+            .all(|f| matches!(f.source.as_str(), "Link" | "End"))
+    );
+    let scan = scan_with_pack(&world.source, options(true)).unwrap();
+    let changes = [
+        pick(&scan, "Alice", "앨리스"),
+        pick(&scan, "Channel", "채널"),
+        pick(&scan, "Journal", "일지"),
+    ];
+    assert_eq!(scan.fields.len(), 5);
+    let contexts = &scan.pack.as_ref().unwrap().contexts;
+    assert!(!format!("{contexts:?}").contains("https://"));
+    assert!(contexts[&changes[1].id][0].contains("click chat"));
+    assert!(!contexts[&pick(&scan, "End", "").id][0].contains("click"));
+    let copy = pack::export(&world.source, &scan, &world.output, &changes).unwrap();
+    let (_, data) = payload(&fs::read(copy.join(TERRAIN)).unwrap(), 0);
+    let blocks = Tag::root(&data).unwrap().get(b"block_entities").unwrap();
+    let sign = blocks
+        .list()
+        .next()
+        .unwrap()
+        .get(b"front_text")
+        .unwrap()
+        .get(b"messages")
+        .unwrap()
+        .list()
+        .next()
+        .unwrap();
+    let cmd = sign
+        .get(b"extra")
+        .unwrap()
+        .list()
+        .next()
+        .unwrap()
+        .get(b"click_event")
+        .unwrap()
+        .get(b"command")
+        .unwrap()
+        .string()
+        .unwrap();
+    assert!(
+        cmd.starts_with("/tellraw @s ")
+            && cmd.contains("https://example.org")
+            && cmd.contains(&changes[1].id)
+    );
+    let book = blocks
+        .list()
+        .nth(1)
+        .unwrap()
+        .get(b"Book")
+        .unwrap()
+        .get(b"components")
+        .unwrap();
+    assert!(book.get(b"minecraft:custom_name").is_some());
+    let content = book.get(b"minecraft:written_book_content").unwrap();
+    assert_eq!(
+        content
+            .get(b"title")
+            .unwrap()
+            .get(b"raw")
+            .unwrap()
+            .string()
+            .unwrap(),
+        "Journal"
+    );
+    assert_eq!(
+        content.get(b"author").unwrap().string().unwrap(),
+        "Private author"
+    );
+    assert_eq!(
+        scan_with_pack(&copy, options(false))
+            .unwrap()
+            .pack
+            .unwrap()
+            .references,
+        scan.pack.unwrap().references
+    );
+}
+
+#[test]
+fn lectern_book_name_uses_the_chunk_version_in_an_upgraded_world() {
+    let world = World::new();
+    let book = compound(&[
+        named(8, "id", string("minecraft:written_book")),
+        named(
+            10,
+            "components",
+            compound(&[named(
+                10,
+                "minecraft:written_book_content",
+                compound(&[named(8, "title", string("Guide"))]),
+            )]),
+        ),
+    ]);
+    let lectern = compound(&[
+        named(8, "id", string("minecraft:lectern")),
+        named(10, "Book", book),
+    ]);
+    let chunk = root(&compound(&[
+        named(3, "DataVersion", 4189_i32.to_be_bytes().to_vec()),
+        named(9, "block_entities", list(10, &[lectern])),
+    ]));
+    world.file(TERRAIN, &anvil(&[(0, 2, &chunk)]));
+    let scan = scan_with_pack(&world.source, options(true)).unwrap();
+    let copy = pack::export(&world.source, &scan, &world.output, &[]).unwrap();
+    let (_, data) = payload(&fs::read(copy.join(TERRAIN)).unwrap(), 0);
+    let block = Tag::root(&data)
+        .unwrap()
+        .get(b"block_entities")
+        .unwrap()
+        .list()
+        .next()
+        .unwrap();
+    let name = block
+        .get(b"Book")
+        .unwrap()
+        .get(b"components")
+        .unwrap()
+        .get(b"minecraft:custom_name")
+        .unwrap();
+    let json: serde_json::Value =
+        serde_json::from_str(&name.string().expect("1.21.4 stores JSON strings")).unwrap();
+    assert_eq!(json["translate"], pick(&scan, "Guide", "").id);
+    assert_eq!(
+        scan_with_pack(&copy, options(false))
+            .unwrap()
+            .pack
+            .unwrap()
+            .references,
+        scan.pack.unwrap().references
+    );
+}
+
+#[test]
+fn legacy_sign_commands_in_zip_keep_their_json_layer_and_links() {
+    use std::io::Read;
+    let world = World::new();
+    version(&world, 2586);
+    let file = "datapacks/example.zip";
+    let member = "data/demo/functions/old.mcfunction";
+    let commands = r##"setblock ~ ~1 ~ oak_sign{Text1:'{"text":"Here","clickEvent":{"action":"run_command","value":"/tellraw @s {\\"text\\":\\"Go now\\"}"}}',Text2:'{"text":"2024.12.24"}'}
+summon minecraft:villager 1 2 3 {CustomName:'{"text":"Trader"}'}
+tellraw @s {"text":"3!","clickEvent":{"action":"suggest_command","value":"/tellraw @s \"Keep\""}}
+tellraw @s {"text":"---->"}
+"##;
+    world.file(file, &datapack_zip(&[(member, commands)]));
+    let scan = scan_with_pack(&world.source, options(true)).unwrap();
+    let report = scan.pack.as_ref().unwrap();
+    assert_eq!(report.extracted, 5);
+    for text in ["Here", "Go now", "2024.12.24", "Trader", "3!"] {
+        assert!(
+            scan.fields.iter().any(|field| field.source == text),
+            "{text}"
+        );
+    }
+    let copy = pack::export(&world.source, &scan, &world.output, &[]).unwrap();
+    let checked = scan_with_pack(&copy, options(false)).unwrap();
+    assert_eq!(checked.pack.unwrap().references, report.references);
+    let mut zip = zip::ZipArchive::new(fs::File::open(copy.join(file)).unwrap()).unwrap();
+    let mut function = String::new();
+    zip.by_name(member)
+        .unwrap()
+        .read_to_string(&mut function)
+        .unwrap();
+    assert!(function.contains(r#"\"Keep\""#) && function.contains("---->"));
+    assert!(!function.contains("fallback") && !function.contains("Go now"));
+}

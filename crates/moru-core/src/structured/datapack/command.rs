@@ -98,46 +98,97 @@ fn physical_line(source: &str) -> (&str, &str) {
     (line, tail)
 }
 
-pub(super) fn component_argument(line: &str) -> Option<&str> {
+// Share the execute grammar with world-only placement commands.
+fn root_command(line: &str) -> Option<(&str, Arguments<'_>)> {
     if line.starts_with(['#', '$']) {
         return None;
     }
     let mut args = Arguments(line);
     loop {
         let name = args.take()?;
-        match name.strip_prefix("minecraft:").unwrap_or(name) {
-            "execute" => args.execute_prefix()?,
-            "tellraw" => {
-                args.take()?;
-                break;
+        let name = name.strip_prefix("minecraft:").unwrap_or(name);
+        if name != "execute" {
+            return Some((name, args));
+        }
+        args.execute_prefix()?;
+    }
+}
+
+pub(super) fn component_argument(line: &str) -> Option<&str> {
+    let (name, mut args) = root_command(line)?;
+    match name {
+        "tellraw" => {
+            args.take()?;
+        }
+        "title" => {
+            args.take()?;
+            if !matches!(args.take()?, "title" | "subtitle" | "actionbar") {
+                return None;
             }
-            "title" => {
+        }
+        "bossbar" => match args.take()? {
+            "add" => {
                 args.take()?;
-                if !matches!(args.take()?, "title" | "subtitle" | "actionbar") {
+            }
+            "set" => {
+                args.take()?;
+                if args.take()? != "name" {
                     return None;
                 }
-                break;
-            }
-            "bossbar" => {
-                match args.take()? {
-                    "add" => {
-                        args.take()?;
-                    }
-                    "set" => {
-                        args.take()?;
-                        if args.take()? != "name" {
-                            return None;
-                        }
-                    }
-                    _ => return None,
-                }
-                break;
             }
             _ => return None,
-        }
+        },
+        _ => return None,
     }
     let argument = args.0.trim_ascii_start();
     (!argument.starts_with('$')).then_some(argument)
+}
+
+pub(super) struct Placement<'a> {
+    pub id: &'a str,
+    pub coords: [&'a str; 3],
+    pub nbt: &'a str,
+    pub start: usize,
+    pub sign: bool,
+}
+
+pub(super) fn placement(line: &str) -> Option<Placement<'_>> {
+    let (name, mut args) = root_command(line)?;
+    let entity = match name {
+        "summon" => Some(args.take()?),
+        "setblock" => None,
+        _ => return None,
+    };
+    let coords = [args.take()?, args.take()?, args.take()?];
+    // Context never includes a selector, a macro argument or arbitrary command text.
+    if !coords.iter().all(|v| {
+        v.len() <= 32
+            && v.bytes()
+                .all(|b| b.is_ascii_digit() || b"~^.-+".contains(&b))
+    }) {
+        return None;
+    }
+    let token = args.take()?;
+    let (id, nbt) = if let Some(id) = entity {
+        (id, token)
+    } else {
+        let (block, _) = token.split_once('{')?;
+        let id = block.split('[').next()?;
+        if !id.ends_with("_sign") && !matches!(id, "sign" | "minecraft:sign") {
+            return None;
+        }
+        (id, &token[block.len()..])
+    };
+    if !nbt.starts_with('{') || id.contains(':') && !id.starts_with("minecraft:") {
+        return None;
+    }
+    Some(Placement {
+        id: id.strip_prefix("minecraft:").unwrap_or(id),
+        coords,
+        nbt,
+        start: line.len() - args.0.len() - nbt.len(),
+        sign: entity.is_none(),
+    })
 }
 
 struct Arguments<'a>(&'a str);

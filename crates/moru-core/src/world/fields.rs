@@ -1,6 +1,5 @@
-//! Only these paths are player-visible targets. In particular, don't descend
-//! into arbitrary inventories or component actions. Only pack extraction
-//! may inspect a command block's Command for visible component arguments.
+//! Direct edits stay limited to the original display fields. The pack walker also
+//! exposes command blocks, entity names and lectern book names to its component parser.
 //! https://minecraft.wiki/w/Block_entity_format
 //! https://minecraft.wiki/w/Entity_format
 //! https://minecraft.wiki/w/Special:PermanentLink/3277044 (written book pages)
@@ -27,6 +26,7 @@ pub(super) enum Codec {
     Legacy,
     Direct,
     Command,
+    BookName { modern: bool },
 }
 
 #[derive(Debug)]
@@ -51,6 +51,7 @@ pub(super) fn visit<'a>(
         bytes,
         contents,
         world_version,
+        false,
         |_, _, tag, codec, kind, part| {
             // Never offer an executable command to direct world editing.
             if matches!(codec, Codec::Command) {
@@ -62,16 +63,17 @@ pub(super) fn visit<'a>(
     Ok(fields.patches)
 }
 
-// Both export modes use the same allowlist. Structural replacements also
-// need the parent to preserve the element type of homogeneous NBT lists.
+// Pack-only paths include names and commands. Structural replacements need
+// the parent to preserve the element type of homogeneous NBT lists.
 pub(super) fn components(
     bytes: &[u8],
     contents: Contents,
     world_version: i32,
+    pack: bool,
     visit: impl FnMut(Tag<'_>, Tag<'_>, Tag<'_>, Codec, FieldKind, Option<u16>) -> Result<(), String>,
 ) -> Result<(), String> {
     let root = Tag::root(bytes)?;
-    let mut fields = Walker(visit);
+    let mut fields = Walker(visit, pack);
     let mut version = world_version;
     let mut level = None;
     let mut blocks = None;
@@ -110,7 +112,7 @@ pub(super) fn components(
     Ok(())
 }
 
-struct Walker<F>(F);
+struct Walker<F>(F, bool);
 
 impl<F> Walker<F>
 where
@@ -174,6 +176,18 @@ where
         }) {
             return Ok(());
         }
+        if self.1 {
+            (self.0)(
+                block,
+                book,
+                book,
+                Codec::BookName {
+                    modern: matches!(codec, Codec::Direct),
+                },
+                FieldKind::ItemName,
+                None,
+            )?;
+        }
         if let Some(pages) = book.get(b"tag").and_then(|tag| tag.get(b"pages")) {
             for (index, page) in pages.list().take(100).enumerate() {
                 (self.0)(
@@ -234,6 +248,7 @@ where
                     "ItemFrame" | "item_frame" | "glow_item_frame" => {
                         entity.get(b"Item").or_else(|| entity.get(b"item"))
                     }
+                    _ if self.1 && id != "player" && !id.contains(':') => None,
                     _ => {
                         if let Some(passengers) = entity.get(b"Passengers") {
                             self.entities(passengers, codec)?;
@@ -550,8 +565,13 @@ pub(crate) fn direct(
 }
 
 pub(super) fn eligible(text: &str, kind: FieldKind) -> bool {
+    text.chars().any(char::is_alphabetic) && visible(text, kind)
+}
+
+pub(super) fn visible(text: &str, kind: FieldKind) -> bool {
+    // Keep numbers, dates and countdowns, but leave decorative separators intact.
     text.len() <= kind.max_units() * 4
-        && text.chars().any(char::is_alphabetic)
+        && text.chars().any(char::is_alphanumeric)
         && !text
             .chars()
             .any(|ch| ch.is_control() && !matches!(ch, '\n' | '\r' | '\t'))

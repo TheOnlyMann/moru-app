@@ -4,20 +4,19 @@
   import { errorDetail, shownPath, type LanguagePair } from './ipc';
   import { chatgptProvider, isLocalProvider } from './providers';
   import type { WorkbenchState } from './state.svelte';
-  import { maxUnits, worldText, type WorldField, type WorldProposal, type WorldScan } from './worldCopy';
+  import { isEdited, maxUnits, worldChanges, worldReviewRows, worldText, type WorldProposal, type WorldReviewRow, type WorldScan } from './worldCopy';
   import Window from './Window.svelte';
 
   let { wb, close }: { wb: WorkbenchState; close: () => void } = $props();
   const id = $props.id();
   type Operation = 'scan' | 'translate' | 'copy';
-  type Row = { field: WorldField; value: string; hasSuggestion: boolean; checked: boolean };
   let resourcePack = $state(true);
   let force = $state(false);
   let external = $state(false);
   let dedup = $state<'global' | 'context' | 'none'>('context');
   let scan = $state.raw<WorldScan | null>(null);
   let review = $state.raw<{ pair: LanguagePair; model: string | null; proposal: WorldProposal | null } | null>(null);
-  let rows = $state<Row[]>([]);
+  let rows = $state<WorldReviewRow[]>([]);
   let busy = $state<Operation | null>(null);
   let problem = $state<string | null>(null);
   let output = $state<string | null>(null);
@@ -32,7 +31,8 @@
     const provider = model.split('/', 1)[0] ?? '';
     return isLocalProvider(provider) ? wb.text.localCost : provider === chatgptProvider ? wb.text.planQuota : null;
   });
-  let selected = $derived(rows.filter((row) => row.checked && isEdited(row)));
+  let modelExtraction = $derived(scan?.pack?.options.force && review?.proposal != null);
+  let changes = $derived(scan && review && worldChanges(scan, review.proposal, rows));
   let pages = $derived(Math.ceil(rows.length / pageSize));
   let shown = $derived(rows.slice(page * pageSize, (page + 1) * pageSize));
   let unsupported = $derived(scan?.unsupported.reduce((sum, chunk) => sum + chunk.count, 0) ?? 0);
@@ -82,8 +82,7 @@
   }
 
   function openReview(world: WorldScan, pair: LanguagePair, model: string | null, proposal: WorldProposal | null) {
-    const suggestions = new Map(proposal?.changes.map(({ id, text }) => [id, text]));
-    rows = world.fields.map((field) => ({ field, value: suggestions.get(field.id) ?? '', hasSuggestion: suggestions.has(field.id), checked: false }));
+    rows = worldReviewRows(world, proposal);
     review = { pair, model, proposal };
     page = 0;
     output = null;
@@ -105,20 +104,16 @@
     });
   }
 
-  function isEdited(row: Row) {
-    return Boolean(row.value.trim()) && row.value !== row.field.source;
-  }
-
   function selectPage() {
     for (const row of shown) if (isEdited(row)) row.checked = true;
   }
 
   function writeCopy() {
     const world = scan;
-    if (!world || (!selected.length && !world.pack?.extracted)) return;
-    const changes = selected.map(({ field, value }) => ({ id: field.id, text: value }));
+    const selected = changes;
+    if (!world || !selected) return;
     return perform('copy', async () => {
-      const destination = await wb.client.call('world_copy', { digest: world.digest, changes });
+      const destination = await wb.client.call('world_copy', { digest: world.digest, changes: selected });
       if (destination) {
         output = destination;
         void focusHeading('output');
@@ -243,7 +238,7 @@
           </details>
         {/if}
         <div class="actions justify-between">
-          <p class="factline">{scan?.pack ? t.packReview : t.review}</p>
+          <p class="factline">{modelExtraction && review.proposal?.changes.length ? t.modelReview : scan?.pack ? t.packReview : t.review}</p>
           <button class="control quiet" type="button" disabled={busy !== null || !shown.some(isEdited)} onclick={selectPage}>{wb.text.selectShown}</button>
         </div>
         <div class="world-table">
@@ -273,7 +268,7 @@
                   <label class="field-label">
                     <span class="sr-only">{wb.text.target} · {kind} · {row.field.id}</span>
                     <textarea class="field" maxlength={maxUnits[row.field.kind]} rows={row.field.kind === 'book_page' || row.field.kind === 'display_text' ? 4 : 2}
-                      disabled={busy !== null} bind:value={row.value} oninput={() => (row.checked = false)} lang={review.pair.target.replaceAll('_', '-')} dir="auto"></textarea>
+                      disabled={busy !== null} bind:value={row.value} oninput={() => { if (!modelExtraction) row.checked = false; }} lang={review.pair.target.replaceAll('_', '-')} dir="auto"></textarea>
                   </label>
                   {#if review.proposal && !row.hasSuggestion}<p class="factline">{t.noProposal}</p>{/if}
                 </div>
@@ -290,9 +285,9 @@
         {/if}
       </section>
       <div class="actions justify-end copy-bar">
-        <span class="factline" role="status">{wb.text.selected} · {wb.number(selected.length)}</span>
-        <button class="control primary" type="button" disabled={busy !== null || (!selected.length && !scan?.pack?.extracted)} onclick={writeCopy}>
-          <FolderOpen size={16} strokeWidth={1.5} />{packOnly ? t.savePack : t.destination}
+        <span class="factline" role="status">{wb.text.selected} · {wb.number(changes?.length ?? 0)}</span>
+        <button class="control primary" type="button" disabled={busy !== null || !changes} onclick={writeCopy}>
+          <FolderOpen size={16} strokeWidth={1.5} />{changes?.length === 0 ? t.sourceOnly : packOnly ? t.savePack : t.destination}
         </button>
       </div>
     {/if}

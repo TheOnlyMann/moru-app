@@ -243,7 +243,8 @@ fn instructions(source: &str, target: &str) -> String {
          Return exactly a JSON array of translated strings in the same order, with no commentary. \
          Each row is a literal fragment of one field, never a whole document; preserve placeholders, format codes, and intended spacing. \
          Respect each character and line limit. A normal sign line has only 90 pixels; a hanging sign only 60. Use very short sign wording. \
-         Use context (location, sign side, function and caller) to disambiguate text. Never translate context itself. \
+         Use location, sign side, function callers and paired titles as context only. Never translate context itself. \
+         For scrolling signs, use the same-coordinate sample for meaning but translate only this fragment and keep its padding. \
          Do not add formatting, commands, links, actions, or translation keys."
     )
 }

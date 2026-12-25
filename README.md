@@ -192,12 +192,18 @@ moru.gg, whose mod page shows the count.
   - By default, translate only the source locale JSON in the pack. Review reference counts and missing keys, then save
     `resources.zip` in a new folder. Keys with no known references can still be used elsewhere.
   - **Force Extraction** replaces supported literals in a copy with language keys and merges them into the selected pack
-    or creates a new one. Export with no translations selected to get a source pack for manual editing.
+    or creates a new one. Model suggestions start selected across all pages. Uncheck any you want to exclude and
+    keep at least one translation selected to save. To export without translations, choose **Edit without a model**.
     Java 1.19.4 and later also get source text as `fallback`.
   - `context` shares identical text by scene and role, `global` shares across the save and `none` keeps each occurrence
     separate. For example, `moru.world.sign.1.2` identifies line two on the first sign face. Existing keys stay intact.
-  - Model requests include location and function caller hints when available. Single-line `tellraw`, `title` and `bossbar`
-    components are supported in loose and zipped datapack functions and command blocks. A function macro such as
+  - Review coordinates, sign faces and lines, function callers and scheduled delays. Context can include a sample from
+    signs placed at the same coordinates or a consecutive title and subtitle with matching conditions and target.
+    Model requests include these hints.
+  - In loose or zipped datapack functions and command blocks, Moru reads single-line `tellraw`, `title` and `bossbar`
+    messages, signs placed by `setblock` and entity names and text displays in `summon`. For click commands, only the
+    displayed message is translated. Lectern books keep the original title and author and use a translated item name.
+    If commands select entities by name, check that they still work in the extracted copy. A function macro such as
     `"Hello, $(name)!"` becomes `"Hello, %1$s!"` with the variable kept in the command's `with` list.
     Whole components built at runtime, continued commands and `say` stay unchanged.
     Check the copy in-game for layout and progression.

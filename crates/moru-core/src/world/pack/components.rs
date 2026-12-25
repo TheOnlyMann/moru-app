@@ -24,33 +24,19 @@ impl Report {
             bytes,
             contents,
             version,
+            true,
             |object, parent, tag, codec, kind, part| {
                 edits.pack.plan.scenes.block(path, slot, object, kind, part);
+                if let Codec::BookName { modern } = codec {
+                    return edits.book_name(tag, modern);
+                }
                 if matches!(codec, Codec::Command | Codec::Legacy) && tag.ty == STRING {
-                    let Some(source) = tag.string() else {
-                        return Ok(());
-                    };
                     let input = if matches!(codec, Codec::Command) {
-                        edits.pack.plan.scenes.block_calls(&source)?;
                         Source::Block
-                    } else if source.trim_start().starts_with(['"', '[', '{'])
-                        && serde_json::from_str::<&serde_json::value::RawValue>(&source).is_ok()
-                    {
-                        Source::Json
                     } else {
-                        return Ok(());
+                        Source::Json
                     };
-                    let patches = edits.pack.text(&source, input, kind)?;
-                    if !patches.is_empty() {
-                        let data = apply_patches(source.as_bytes(), &patches)?;
-                        edits.patches.push(Patch {
-                            span: tag.range(),
-                            bytes: nbt::encoded_string(
-                                std::str::from_utf8(&data).map_err(detail)?,
-                            )?,
-                        });
-                    }
-                    return Ok(());
+                    return edits.encoded(tag, input, kind);
                 }
                 edits.direct(parent, tag, kind)
             },
@@ -75,67 +61,96 @@ impl Report {
         kind: FieldKind,
     ) -> Result<Vec<Patch>, String> {
         let mut patches = Vec::new();
-        datapack::world::visit(source, input, |text, reference, mut span, named, site| {
-            if let (Source::Function(id), Some(site)) = (input, site) {
-                self.plan.scenes.command(id, site.line, site.category);
-            }
-            if reference {
-                return self.reference(text);
-            }
-            let (key, args) = if site.is_some_and(|s| s.macro_line) && text.contains("$(") {
-                if !self.options.force || !fields::eligible(text, kind) {
+        let mut previous: Option<(usize, String, &str, String)> = None;
+        datapack::world::visit(
+            source,
+            input,
+            self.plan.modern_components,
+            |text, reference, mut span, named, site| {
+                let source = site.source;
+                self.plan.scenes.site(input, site);
+                let kind = match site.category {
+                    "name" => FieldKind::ItemName,
+                    "display" => FieldKind::DisplayText,
+                    "sign" => FieldKind::Sign,
+                    "hanging_sign" => FieldKind::HangingSign,
+                    _ if site.clicked => FieldKind::Language,
+                    _ => kind,
+                };
+                let (key, args) = if reference {
+                    self.reference(text)?;
+                    (text.to_owned(), Vec::new())
+                } else if site.macro_line && text.contains("$(") {
+                    if !self.options.force || !fields::eligible(text, kind) {
+                        return Ok(());
+                    }
+                    let Some((template, args)) = macro_template(text) else {
+                        return Ok(());
+                    };
+                    // Only literal substitutions in quoted strings are safe here.
+                    let token = &source[span.clone()];
+                    if !token.starts_with(['"', '\'']) || token.matches("$(").count() != args.len()
+                    {
+                        return Ok(());
+                    }
+                    (self.insert_literal(kind, template)?, args)
+                } else {
+                    let Some(key) = self.literal(text, kind)? else {
+                        return Ok(());
+                    };
+                    (key, Vec::new())
+                };
+                if let Some(target) = site.title_target {
+                    if let Some((line, other, role, prior)) = &previous
+                        && *line + 1 == site.line
+                        && other == target
+                        && *role != site.category
+                    {
+                        self.plan.scenes.pair(prior, &key, &self.references);
+                    }
+                    previous = Some((site.line, target.to_owned(), site.category, key.clone()));
+                }
+                if reference {
                     return Ok(());
                 }
-                let Some((template, args)) = macro_template(text) else {
-                    return Ok(());
-                };
-                // Only literal substitutions in quoted strings are safe here.
-                let token = &source[span.clone()];
-                if !token.starts_with(['"', '\'']) || token.matches("$(").count() != args.len() {
-                    return Ok(());
+                let mut content = format!("\"translate\":\"{key}\"");
+                if self.fallback {
+                    let value =
+                        serde_json::to_string(&self.plan.generated[&key]).map_err(detail)?;
+                    content.push_str(&format!(",\"fallback\":{value}"));
                 }
-                (self.insert_literal(kind, template)?, args)
-            } else {
-                let Some(key) = self.literal(text, kind)? else {
-                    return Ok(());
+                if !args.is_empty() {
+                    // Variables are validated identifiers. Use the original
+                    // quote so SNBT substitution sees the same delimiters.
+                    let quote = char::from(source.as_bytes()[span.start]);
+                    let with = args.join(&format!("{quote},{quote}"));
+                    content.push_str(&format!(",\"with\":[{quote}{with}{quote}]"));
+                }
+                let replacement = if named {
+                    // The parser identified a literal member. Check its exact key
+                    // spelling before replacing the key and value together.
+                    let left = source[..span.start]
+                        .trim_end()
+                        .strip_suffix(':')
+                        .ok_or(INVALID)?
+                        .trim_end();
+                    let before = ["\"text\"", "'text'", "text"]
+                        .into_iter()
+                        .find_map(|name| left.strip_suffix(name))
+                        .ok_or(INVALID)?;
+                    span.start = before.len();
+                    content
+                } else {
+                    format!("{{{content}}}")
                 };
-                (key, Vec::new())
-            };
-            let mut content = format!("\"translate\":\"{key}\"");
-            if self.fallback {
-                let value = serde_json::to_string(&self.plan.generated[&key]).map_err(detail)?;
-                content.push_str(&format!(",\"fallback\":{value}"));
-            }
-            if !args.is_empty() {
-                // Variables are validated identifiers. Use the original
-                // quote so SNBT substitution sees the same delimiters.
-                let quote = char::from(source.as_bytes()[span.start]);
-                let with = args.join(&format!("{quote},{quote}"));
-                content.push_str(&format!(",\"with\":[{quote}{with}{quote}]"));
-            }
-            let replacement = if named {
-                // The parser identified a literal member. Check its exact key
-                // spelling before replacing the key and value together.
-                let left = source[..span.start]
-                    .trim_end()
-                    .strip_suffix(':')
-                    .ok_or(INVALID)?
-                    .trim_end();
-                let before = ["\"text\"", "'text'", "text"]
-                    .into_iter()
-                    .find_map(|name| left.strip_suffix(name))
-                    .ok_or(INVALID)?;
-                span.start = before.len();
-                content
-            } else {
-                format!("{{{content}}}")
-            };
-            patches.push(Patch {
-                span,
-                bytes: replacement.into_bytes(),
-            });
-            Ok(())
-        })?;
+                let (span, replacement) = site.lift(span, replacement).ok_or(INVALID)?;
+                patches.push(Patch {
+                    span,
+                    bytes: replacement.into_bytes(),
+                });
+                Ok(())
+            },
+        )?;
         patches.sort_by_key(|patch| patch.span.start);
         Ok(patches)
     }
@@ -173,6 +188,119 @@ struct Components<'a> {
 }
 
 impl Components<'_> {
+    fn encoded(&mut self, tag: Tag<'_>, input: Source<'_>, kind: FieldKind) -> Result<(), String> {
+        let Some(source) = tag.string() else {
+            return Ok(());
+        };
+        if matches!(input, Source::Json)
+            && (!source.trim_start().starts_with(['"', '[', '{'])
+                || serde_json::from_str::<&serde_json::value::RawValue>(&source).is_err())
+        {
+            return Ok(());
+        }
+        if matches!(input, Source::Block) {
+            self.pack.plan.scenes.block_calls(&source)?;
+        }
+        let patches = self.pack.text(&source, input, kind)?;
+        if !patches.is_empty() {
+            let data = apply_patches(source.as_bytes(), &patches)?;
+            self.patches.push(Patch {
+                span: tag.range(),
+                bytes: nbt::encoded_string(std::str::from_utf8(&data).map_err(detail)?)?,
+            });
+        }
+        Ok(())
+    }
+
+    // A written book's title is a plain string. Keep it intact and use the
+    // item's display component instead. Never bypass a filtered title.
+    fn book_name(&mut self, book: Tag<'_>, modern: bool) -> Result<(), String> {
+        let kind = FieldKind::ItemName;
+        let (parent, name, title, wrap) = if let Some(tags) = book.get(b"components") {
+            if let Some(name) = tags
+                .get(b"minecraft:custom_name")
+                .or_else(|| tags.get(b"custom_name"))
+            {
+                return if modern {
+                    self.direct(tags, name, kind)
+                } else {
+                    self.encoded(name, Source::Json, kind)
+                };
+            }
+            let Some(title) = tags
+                .get(b"minecraft:written_book_content")
+                .or_else(|| tags.get(b"written_book_content"))
+                .and_then(|c| c.get(b"title"))
+            else {
+                return Ok(());
+            };
+            if title.get(b"filtered").is_some()
+                || tags.get(b"minecraft:item_name").is_some()
+                || tags.get(b"item_name").is_some()
+            {
+                return Ok(());
+            }
+            (
+                tags,
+                "minecraft:custom_name",
+                title.get(b"raw").unwrap_or(title),
+                false,
+            )
+        } else if let Some(tag) = book.get(b"tag") {
+            let display = tag.get(b"display");
+            if let Some(name) = display.and_then(|d| d.get(b"Name")) {
+                return self.encoded(name, Source::Json, kind);
+            }
+            let Some(title) = tag.get(b"title") else {
+                return Ok(());
+            };
+            if tag.get(b"filtered_title").is_some() {
+                return Ok(());
+            }
+            (display.unwrap_or(tag), "Name", title, display.is_none())
+        } else {
+            return Ok(());
+        };
+        if parent.ty != COMPOUND {
+            return Ok(());
+        }
+        let Some(text) = title.string() else {
+            return Ok(());
+        };
+        let Some(key) = self.pack.literal(&text, kind)? else {
+            return Ok(());
+        };
+        let mut bytes = Vec::new();
+        if wrap {
+            bytes.push(COMPOUND);
+            bytes.extend(nbt::encoded_string("display")?);
+        }
+        if name != "Name" && modern {
+            bytes.push(COMPOUND);
+            bytes.extend(nbt::encoded_string(name)?);
+            bytes.push(STRING);
+            bytes.extend(self.pack.member(&key)?);
+            bytes.push(0);
+        } else {
+            let mut component = serde_json::json!({"translate":key});
+            if self.pack.fallback {
+                component["fallback"] = serde_json::json!(self.pack.plan.generated[&key]);
+            }
+            bytes.push(STRING);
+            bytes.extend(nbt::encoded_string(name)?);
+            bytes.extend(nbt::encoded_string(&component.to_string())?);
+        }
+        if wrap {
+            bytes.push(0);
+        }
+        let end = parent.range().end - 1;
+        self.patches.push(Patch {
+            span: end..end,
+            bytes,
+        });
+        Ok(())
+    }
+
     fn direct(&mut self, parent: Tag<'_>, tag: Tag<'_>, kind: FieldKind) -> Result<(), String> {
         match tag.ty {
             COMPOUND => {
@@ -202,6 +330,13 @@ impl Components<'_> {
                 }
                 if let Some(extra) = tag.get(b"extra").filter(|v| v.ty == LIST) {
                     self.direct(tag, extra, kind)?;
+                }
+                if let Some(click) = tag.get(b"click_event")
+                    && click.get(b"action").and_then(Tag::string).as_deref() == Some("run_command")
+                    && let Some(command) = click.get(b"command")
+                {
+                    self.encoded(command, Source::Click, FieldKind::Language)?;
+                    self.pack.plan.scenes.end_click();
                 }
             }
             LIST => {

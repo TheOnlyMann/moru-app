@@ -1,12 +1,34 @@
 //! Derive names and compact location hints from visible components only.
 //! Never put the world path, commands or selectors into a model request.
 use super::{BTreeMap, BTreeSet, Dedup, FieldKind, LIMIT, Path, Tag};
+use crate::structured::datapack::world::{Site, Source};
 use regex::Regex;
 use std::sync::LazyLock;
 
 #[derive(Debug, Default)]
+struct SignLine {
+    keys: BTreeSet<String>,
+    dimension: Option<String>,
+    ambiguous: bool,
+    placed: bool,
+}
+
+#[derive(Debug)]
+struct Occurrence {
+    location: String,
+    function: Option<String>,
+    sign: Option<String>,
+    partner: Option<String>,
+}
+
+#[derive(Debug, Default)]
 pub(super) struct Scenes {
     stem: String,
+    detail: String,
+    click: Option<&'static str>,
+    sign: Option<String>,
+    sign_dimension: Option<String>,
+    signs: BTreeMap<String, SignLine>,
     base: String,
     group: String,
     line: Option<u16>,
@@ -15,7 +37,7 @@ pub(super) struct Scenes {
     function: Option<String>,
     counts: BTreeMap<String, usize>,
     shared: BTreeMap<(String, String), String>,
-    sites: BTreeMap<String, Vec<(String, Option<String>)>>,
+    sites: BTreeMap<String, Vec<Occurrence>>,
     callers: BTreeMap<String, BTreeSet<String>>,
 }
 
@@ -71,6 +93,9 @@ impl Scenes {
                 .trim_start_matches("dimensions/")
                 .replacen('/', ":", 1),
         };
+        self.detail.clear();
+        self.click = None;
+        self.sign = None;
         let stem = match kind {
             FieldKind::Sign | FieldKind::HangingSign => "sign",
             FieldKind::BookPage => "book",
@@ -86,7 +111,14 @@ impl Scenes {
         };
         let line = if stem == "sign" {
             let index = part.unwrap_or(1) - 1;
-            place.push_str(if index < 4 { " front" } else { " back" });
+            let side = if index < 4 { "front" } else { "back" };
+            if position.len() == 3 {
+                let address = format!("{} {side} #{}", position.join(", "), index % 4 + 1);
+                self.sign_dimension = Some(dimension.clone());
+                self.sign = Some(address);
+            }
+            place.push(' ');
+            place.push_str(side);
             Some(index % 4 + 1)
         } else {
             part
@@ -108,14 +140,41 @@ impl Scenes {
         self.calls(&caller, command.trim().trim_start_matches('/'))
     }
 
-    pub(super) fn command(&mut self, function: &str, line: usize, kind: &str) {
+    pub(super) fn site(&mut self, input: Source<'_>, site: Site<'_>) {
+        self.detail.clear();
+        self.click = site.clicked.then_some(site.category);
+        if matches!(input, Source::Function(_) | Source::Block) {
+            self.sign = None;
+        }
+        if let Source::Function(function) = input {
+            self.command(function, site.line, site.category);
+        }
+        if let Some(coords) = site.coords {
+            let xyz = coords.join(", ");
+            self.detail = format!(" at ({xyz})");
+            if let Some((face, n)) = site.row {
+                self.detail.push_str(&format!(" {face} #{n}"));
+                if !site.clicked && coords.iter().all(|v| v.parse::<i32>().is_ok()) {
+                    let address = format!("{xyz} {face} #{n}");
+                    self.sign_dimension = None;
+                    self.sign = Some(address);
+                }
+            }
+        }
+    }
+
+    pub(super) fn end_click(&mut self) {
+        self.click = None;
+    }
+
+    fn command(&mut self, function: &str, line: usize, kind: &str) {
         let scene = function
             .split_once(':')
             .map_or(function, |(_, s)| s)
             .split('/')
             .next()
             .unwrap_or("map");
-        let scene = scene.replace('.', "_");
+        let scene = scene.replace(['.', ' '], "_");
         let stem = format!("{scene}.{kind}");
         self.start(stem, format!("{function}:{line}"), None);
         self.location = format!("{kind} {function}:{line}");
@@ -175,9 +234,33 @@ impl Scenes {
     }
 
     pub(super) fn record(&mut self, key: &str) {
+        let sign = self.sign.as_ref().filter(|_| self.click.is_none());
+        if let Some(sign) = sign {
+            let group = self.signs.entry(sign.clone()).or_default();
+            if let Some(dimension) = &self.sign_dimension {
+                if let Some(other) = &group.dimension {
+                    group.ambiguous |= other != dimension;
+                } else {
+                    group.dimension = Some(dimension.clone());
+                }
+            } else {
+                group.placed = true;
+            }
+            group.keys.insert(key.to_owned());
+        }
         let sites = self.sites.entry(key.to_owned()).or_default();
         if sites.len() < 3 {
-            sites.push((self.location.clone(), self.function.clone()));
+            let mut location = format!("{}{}", self.location, self.detail);
+            if let Some(category) = self.click {
+                location.push_str(" click ");
+                location.push_str(category);
+            }
+            sites.push(Occurrence {
+                location,
+                function: self.function.clone(),
+                sign: sign.cloned(),
+                partner: None,
+            });
         }
     }
 
@@ -207,17 +290,63 @@ impl Scenes {
         Ok(())
     }
 
-    pub(super) fn finish(self) -> BTreeMap<String, Vec<String>> {
+    pub(super) fn pair(&mut self, a: &str, b: &str, references: &BTreeMap<String, usize>) {
+        // Keys can be shared across levels. Only annotate these two occurrences,
+        // and never overwrite a saved hint when later sites exceed the cap.
+        if a != b {
+            for (key, other) in [(a, b), (b, a)] {
+                if let Some(site) = self
+                    .sites
+                    .get_mut(key)
+                    .and_then(|sites| sites.get_mut(references[key] - 1))
+                {
+                    site.partner = Some(other.to_owned());
+                }
+            }
+        }
+    }
+
+    pub(super) fn finish(
+        self,
+        generated: &BTreeMap<String, String>,
+        sources: &BTreeMap<String, String>,
+    ) -> BTreeMap<String, Vec<String>> {
+        // Same coordinates are evidence, not proof of runtime order or dimension.
+        // Share a visible line, never command text, selectors or event payloads.
+        let mut samples = BTreeMap::new();
+        let visible = |key: &String| generated.get(key).or_else(|| sources.get(key));
+        for (address, line) in self.signs {
+            if line.placed
+                && !line.ambiguous
+                && line.keys.len() > 1
+                && let Some(sample) = line
+                    .keys
+                    .iter()
+                    .filter_map(visible)
+                    .max_by_key(|v| v.trim().chars().count())
+            {
+                samples.insert(address, sample.trim().chars().take(80).collect::<String>());
+            }
+        }
         self.sites
             .into_iter()
             .map(|(key, sites)| {
                 let locations = sites
                     .into_iter()
-                    .map(|(mut location, function)| {
-                        if let Some(callers) = function.and_then(|f| self.callers.get(&f)) {
+                    .map(|site| {
+                        let mut location = site.location;
+                        if let Some(callers) = site.function.and_then(|f| self.callers.get(&f)) {
                             location.push_str(" called by ");
                             location
                                 .push_str(&callers.iter().cloned().collect::<Vec<_>>().join(", "));
+                        }
+                        if let Some(sample) = site.sign.and_then(|address| samples.get(&address)) {
+                            location.push_str(" · same sign coordinates: ");
+                            location.push_str(sample);
+                        }
+                        if let Some(text) = site.partner.as_ref().and_then(visible) {
+                            location.push_str(" · paired title/subtitle: ");
+                            location.extend(text.chars().take(100));
                         }
                         location.chars().take(300).collect()
                     })

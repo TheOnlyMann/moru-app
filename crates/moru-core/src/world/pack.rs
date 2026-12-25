@@ -91,6 +91,7 @@ struct Plan {
     input: Option<PathBuf>,
     fingerprint: [u8; 32],
     scenes: scene::Scenes,
+    modern_components: bool,
 }
 
 fn check_member(name: &str, symlink: bool, names: &mut BTreeSet<String>) -> Result<(), String> {
@@ -183,7 +184,10 @@ impl Report {
             references: BTreeMap::new(),
             missing: Vec::new(),
             extracted: 0,
-            plan: Plan::default(),
+            plan: Plan {
+                modern_components: snapshot.version >= 4298,
+                ..Plan::default()
+            },
         };
         if let Some(path) = external.or_else(|| embedded.map(|name| snapshot.root.join(name))) {
             let mut file = super::snapshot::open_read(&path).map_err(detail)?;
@@ -231,7 +235,6 @@ impl Report {
         }
         if let Some(name) = path.to_str()
             && name.ends_with(".mcfunction")
-            && datapack::accepts(&name.replace('\\', "/"))
         {
             file.rewind().map_err(detail)?;
             let edits = self
@@ -245,6 +248,15 @@ impl Report {
     }
 
     fn function(&mut self, name: &str, reader: impl Read) -> Result<Vec<Patch>, String> {
+        // Map authors keep spare functions with spaces in their filenames.
+        // Inspect their text without renaming them or changing vanilla lookup.
+        let path = name.replace('\\', "/");
+        let Some((dir, file)) = path.rsplit_once('/') else {
+            return Ok(Vec::new());
+        };
+        if !datapack::accepts(&format!("{dir}/{}", file.replace(' ', "_"))) {
+            return Ok(Vec::new());
+        }
         let Some(function) = scene::function_id(name) else {
             return Ok(Vec::new());
         };
@@ -287,7 +299,7 @@ impl Report {
             let entry = zip.by_index(index).map_err(detail)?;
             let name = entry.name().map_err(detail)?.into_owned();
             check_member(&name, entry.is_symlink(), &mut names)?;
-            if name.ends_with(".mcfunction") && datapack::accepts(&name) {
+            if name.ends_with(".mcfunction") {
                 functions.push((name, index));
             }
         }
@@ -415,7 +427,7 @@ impl Report {
     }
 
     fn literal(&mut self, text: &str, kind: FieldKind) -> Result<Option<String>, String> {
-        if !self.options.force || !fields::eligible(text, kind) {
+        if !self.options.force || !fields::visible(text, kind) {
             return Ok(None);
         }
         self.insert_literal(kind, text.replace('%', "%%")).map(Some)
@@ -447,7 +459,8 @@ impl Report {
                 output::pack_metadata(format, "Moru world translations")
             };
         }
-        self.contexts = std::mem::take(&mut self.plan.scenes).finish();
+        self.contexts =
+            std::mem::take(&mut self.plan.scenes).finish(&self.plan.generated, &self.plan.sources);
         self.missing = self
             .references
             .keys()

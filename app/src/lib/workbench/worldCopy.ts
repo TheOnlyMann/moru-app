@@ -25,6 +25,28 @@ export type WorldScan = {
 export type WorldChange = { id: string; text: string };
 export type WorldProposal = { changes: WorldChange[]; provider_error: string | null };
 
+export type WorldReviewRow = { field: WorldField; value: string; hasSuggestion: boolean; checked: boolean };
+
+export function worldReviewRows(world: WorldScan, proposal: WorldProposal | null): WorldReviewRow[] {
+  const suggestions = new Map(proposal?.changes.map(({ id, text }) => [id, text]));
+  const force = world.pack?.options.force ?? false;
+  return world.fields.map((field) => {
+    const hasSuggestion = suggestions.has(field.id);
+    return { field, value: suggestions.get(field.id) ?? '', hasSuggestion, checked: force && hasSuggestion };
+  });
+}
+
+export function isEdited(row: WorldReviewRow) {
+  return Boolean(row.value.trim()) && row.value !== row.field.source;
+}
+
+export function worldChanges(world: WorldScan, proposal: WorldProposal | null, rows: WorldReviewRow[]): WorldChange[] | null {
+  const changes = rows.filter((row) => row.checked && isEdited(row))
+    .map(({ field, value }) => ({ id: field.id, text: value }));
+  // Only manual extraction may intentionally create a source pack without translations.
+  return changes.length || (proposal === null && world.pack?.extracted) ? changes : null;
+}
+
 const index = { ko: 0, en: 1, ja: 2, 'zh-CN': 3 } as const;
 const words = {
   externalPack: ['외부 ZIP 우선 사용 (선택 사항)', 'Prefer an external ZIP (optional)', '外部 ZIP を優先（任意）', '优先使用外部 ZIP（可选）'],
@@ -35,6 +57,8 @@ const words = {
   none: ['각각 분리', 'Keep separate', '個別に翻訳', '分别翻译'],
   packPrivacy: ['모델에 문구, 위치 좌표, 함수 이름과 호출 관계를 보내요. 보낼 권한을 확인해 주세요.', 'The model receives text, coordinates, function names and callers. Confirm you have permission to send them.', 'テキスト・座標・関数名・呼び出し関係をモデルへ送信します。権限を確認してください。', '将向模型发送文本、坐标、函数名和调用关系。请确认有权发送。'],
   packLocal: ['원본 월드와 ZIP은 그대로 둬요. 파일 전체는 모델에 보내지 않아요.', 'The original save and ZIP stay intact. Whole files are never sent to a model.', '元のワールドと ZIP は変更せず、ファイル全体はモデルに送信しません。', '保留原始世界和 ZIP，不向模型发送整个文件。'],
+  modelReview: ['모든 페이지의 번역 제안을 미리 선택했어요. 제외할 문구는 선택을 해제하세요.', 'Suggestions on all pages are selected by default. Uncheck any you want to exclude.', '全ページの翻訳候補を選択済みです。除外する項目のチェックを外してください。', '已默认选中所有页面的翻译建议。请取消选中要排除的条目。'],
+  sourceOnly: ['번역 없이 원문 팩과 복사본 만들기', 'Create source pack and copy without translations', '翻訳せずに原文パックとコピーを作成', '仅生成原文资源包和世界副本'],
   packReview: ['팩에 적용할 번역을 골라 주세요.', 'Choose translations for the pack.', 'パックに適用する翻訳を選んでください。', '请选择要应用到资源包的译文。'],
   pack: ['리소스팩 번역', 'Translate resource pack', 'リソースパックを翻訳', '翻译资源包'],
   packOnly: ['월드와 키를 대조하고 resources.zip만 새 폴더에 저장해요.', 'Check world references and save only resources.zip in a new folder.', 'ワールドのキーを照合し、新しいフォルダーに resources.zip のみ保存します。', '核对世界引用，仅在新文件夹中保存 resources.zip。'],
@@ -52,7 +76,7 @@ const words = {
   'world-pack-invalid': ['팩 형식과 중복 키를 확인해 주세요.', 'Check the pack format and conflicting keys.', 'パックの形式とキーの重複を確認してください。', '请检查资源包格式和冲突的键。'],
   choose: ['월드 폴더 고르기', 'Choose world folder', 'ワールドフォルダーを選択', '选择世界文件夹'],
   closed: ['마인크래프트에서 닫은 Java 월드 폴더를 골라 주세요.', 'Close the Java world in Minecraft before selecting its folder.', 'Minecraft で閉じた Java 版ワールドのフォルダーを選んでください。', '请先在 Minecraft 中关闭 Java 版世界，再选择其文件夹。'],
-  commands: ['명령 블록 · 데이터팩 함수와 매크로 (폴더 및 ZIP)', 'Command blocks · datapack functions and macros (folder or ZIP)', 'コマンドブロック・データパックの関数とマクロ（フォルダー・ZIP）', '命令方块 · 数据包函数和宏（文件夹或 ZIP）'],
+  commands: ['엔티티 이름 · 클릭 메시지 · 명령 블록 · 데이터팩 함수와 매크로 (폴더 및 ZIP)', 'Entity names · click messages · command blocks · datapack functions and macros (folder or ZIP)', 'エンティティ名・クリック時のメッセージ・コマンドブロック・データパックの関数とマクロ（フォルダー・ZIP）', '实体名称 · 点击消息 · 命令方块 · 数据包函数和宏（文件夹或 ZIP）'],
   scope: ['표지판 · 독서대의 책 · 디스플레이와 액자', 'Signs · lectern books · displays and item frames', '看板・書見台の本・ディスプレイと額縁', '告示牌 · 讲台书籍 · 展示实体和物品展示框'],
   local: ['원본은 그대로 두고 복사본만 저장해요. 월드 파일은 업로드하지 않아요.', 'Only the copy is edited. World files are never uploaded.', '変更するのはコピーだけです。ワールドのファイルはアップロードしません。', '只修改副本，不上传世界文件。'],
   scan: ['월드 읽는 중', 'Reading world', 'ワールドを読み込み中', '正在读取世界'],
