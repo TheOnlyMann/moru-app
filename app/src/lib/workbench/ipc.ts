@@ -343,7 +343,7 @@ type Commands = {
   picture_save: [{id:string; token:string},string|null];
   world_scan: [{pack?:LanguagePair & {force:boolean;external:boolean;dedup:"global"|"context"|"none"}}, WorldScan|null];
   world_translate: [{digest:string;source:string;target:string;model:string},WorldProposal];
-  world_copy: [{digest:string;changes:WorldChange[]},string|null];
+  world_copy: [{digest:string;changes:WorldChange[];fonts?:string[]},string|null];
   save_settings: [{ settings: Settings }, Settings];
   set_provider_key: [{ provider: string; key: string }, null];
   /** `key`: absent keeps the saved one, empty removes it. An empty `url` forgets the server. */

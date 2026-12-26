@@ -1,8 +1,11 @@
 import type { Locale } from './ipc';
+import type { WorldPreview } from './worldPreview';
 
 export type WorldKind = 'sign' | 'hanging_sign' | 'book_page' | 'display_text' | 'item_name' | 'item_lore' | 'language';
 export type WorldField = { id: string; kind: WorldKind; part: number | null; source: string };
 export type WorldScan = {
+  preview?: WorldPreview;
+  data_version?: number;
   world: string;
   digest: string;
   regions: number;
@@ -49,6 +52,30 @@ export function worldChanges(world: WorldScan, proposal: WorldProposal | null, r
 
 const index = { ko: 0, en: 1, ja: 2, 'zh-CN': 3 } as const;
 const words = {
+  gameCheck: ['게임에서 확인', 'Check in Minecraft', 'ゲームで確認', '在游戏中检查'],
+  gameHelp: ['같은 버전과 팩을 쓰는 테스트 월드에서 치트를 켜고 명령을 실행하세요. 책을 열거나 표지판을 설치해 확인하세요. 현재 번역과 원래 글꼴만 사용하며 클릭 동작은 제외해요.', 'Use a test world with commands enabled, the same version and pack. Open the book or place the sign. Uses the translation and original fonts without click actions.', '同じバージョンとパックのテストワールドでチートを有効にして実行してください。本を開くか看板を設置して確認します。クリック操作は含みません。', '在相同版本和资源包的测试世界中启用作弊并执行命令。打开书或放置告示牌进行检查。使用译文和原字体，不含点击操作。'],
+  longCommand: ['채팅 길이 제한을 넘습니다. 아래 한 줄을 함수 파일에 넣고 플레이어로 실행하세요.', 'Too long for chat. Put this line in a function and run it as the player.', 'チャットの上限を超えます。この行を関数に入れ、プレイヤーとして実行してください。', '超出聊天长度限制。将此行放在函数文件中，以玩家身份执行。'],
+  gameUnavailable: ['동적 내용이나 형식 제한으로 검수용 명령을 만들 수 없어요.', 'Dynamic text or format limits prevent making a sample.', '動的な内容または形式の制限によりコマンドを作成できません。', '动态内容或格式限制导致无法生成命令。'],
+  preview: ['미리보기', 'Preview', 'プレビュー', '预览'],
+  front: ['앞면', 'Front', '表', '正面'],
+  back: ['뒷면', 'Back', '裏', '背面'],
+  lines: ['줄', 'lines', '行', '行'],
+  fontPreview: ['글꼴 미리보기', 'Font preview', 'フォントプレビュー', '字体预览'],
+  fontAlert: ['한글 글꼴 확인', 'Check Hangul support', 'ハングルの表示を確認', '检查韩文支持'],
+  nextAlert: ['다음 경고 보기', 'Next warning', '次の警告', '下一条警告'],
+  missingGlyphs: ['글꼴에 없는 문자', 'Missing glyphs', '未収録の文字', '缺失字符'],
+  unknownGlyphs: ['지원 여부 미확인', 'Unverified glyphs', '表示未確認の文字', '未确认支持的字符'],
+  clientFont: ['설치된 글꼴', 'Installed font', 'インストール済みフォント', '已安装字体'],
+  otherVersion: ['월드와 다른 버전', 'Different from world version', 'ワールドと異なるバージョン', '与世界版本不同'],
+  estimatedFont: ['클라이언트 글꼴 없음 · 기본 글꼴 폭 추정', 'Client fonts unavailable · estimated default widths', 'クライアントのフォントなし · 幅は概算', '未找到客户端字体 · 估算默认宽度'],
+  addFallback: ['출력 팩에서 빠진 글자에 기본 글꼴 사용', 'Use default for missing glyphs in output pack', '出力パックの不足文字に標準フォントを使用', '在输出包中用默认字体补全缺字'],
+  sharedFont: ['기존 문자와 아이콘은 유지됩니다. 이 글꼴을 쓰는 모든 위치에 적용됩니다.', 'Keeps existing glyphs and icons. Applies everywhere this font is used.', '既存の文字とアイコンを維持し、このフォントの全使用箇所に適用します。', '保留已有字符和图标。对使用该字体的所有位置生效。'],
+  fontChanges: ['보완할 글꼴', 'Font fallbacks', '補完するフォント', '补全字体'],
+  simulateDefault: ['번역문을 기본 글꼴로 비교 (저장 안 됨)', 'Compare with default font (preview only)', '訳文を標準フォントで比較（保存なし）', '使用默认字体对比译文（仅预览）'],
+  tooLarge: ['표시 영역을 넘습니다. 문구를 줄이거나 줄바꿈을 확인하세요.', 'Text exceeds the available space. Shorten it or check line breaks.', '表示範囲を超えています。文字数や改行を確認してください。', '文字超出显示区域，请缩短文字或检查换行。'],
+  previewNote: ['현재 입력과 선택한 주변 번역을 함께 표시해요. 게임의 줄바꿈과 저장 시 길이 검사는 다를 수 있어요.', 'Shows this draft and selected neighbors. In-game wrapping and save limits may differ.', '入力中の文と選択済みの訳文を表示します。ゲームの改行や保存時の判定と異なる場合があります。', '显示当前草稿和已选的相邻译文。游戏换行和保存检查可能不同。'],
+  dynamicPreview: ['동적 문구 또는 긴 내용은 일부만 표시해요.', 'Dynamic or long content is shown in part.', '動的な文や長い文は一部のみ表示します。', '动态文本或长文本仅显示部分内容。'],
+  partialPreview: ['미리보기 용량 제한으로 일부 문구나 글꼴을 생략했어요.', 'Some text or fonts exceeded the preview budget.', '容量制限のため一部の文やフォントを省略しました。', '预览容量有限，已省略部分文本或字体。'],
   externalPack: ['외부 ZIP 우선 사용 (선택 사항)', 'Prefer an external ZIP (optional)', '外部 ZIP を優先（任意）', '优先使用外部 ZIP（可选）'],
   chooseZip: ['월드 폴더를 고른 다음 팩 ZIP을 선택하세요.', 'Choose the pack ZIP after selecting the world folder.', 'ワールドの次にパック ZIP を選択します。', '选择世界后再选择资源包 ZIP。'],
   dedup: ['동일 원문 처리', 'Duplicate text', '同じ原文の処理', '重复文本'],

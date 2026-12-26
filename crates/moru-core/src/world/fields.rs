@@ -13,6 +13,7 @@ use std::ops::Range;
 use super::{
     FieldKind,
     nbt::{self, COMPOUND, LIST, STRING, Tag},
+    preview::{Preview, Style},
 };
 
 #[derive(Clone, Copy)]
@@ -41,8 +42,12 @@ pub(super) fn visit<'a>(
     bytes: &[u8],
     contents: Contents,
     world_version: i32,
+    mut preview: Option<(&mut Preview, &str, usize)>,
     select: impl FnMut(usize, usize, FieldKind, Option<u16>, &str) -> Result<Selection<'a>, String>,
 ) -> Result<Vec<Patch>, String> {
+    if let Some((view, _, _)) = &mut preview {
+        view.reset();
+    }
     let mut fields = Fields {
         select,
         patches: Vec::new(),
@@ -52,12 +57,15 @@ pub(super) fn visit<'a>(
         contents,
         world_version,
         false,
-        |_, _, tag, codec, kind, part| {
+        |object, _, tag, codec, kind, part| {
             // Never offer an executable command to direct world editing.
             if matches!(codec, Codec::Command) {
                 return Ok(());
             }
-            fields.component(tag, codec, kind, part)
+            if let Some((view, _, _)) = &mut preview {
+                view.begin(object.start, kind, part);
+            }
+            fields.component(tag, codec, kind, part, preview.as_mut())
         },
     )?;
     Ok(fields.patches)
@@ -339,16 +347,22 @@ where
         codec: Codec,
         kind: FieldKind,
         part: Option<u16>,
+        mut preview: Option<&mut (&mut Preview, &str, usize)>,
     ) -> Result<(), String> {
         let mut index = 0;
         let mut old = Layout::default();
         let mut new = Layout::default();
-        let mut dynamic = false;
+        let mut dynamic = ComponentFlags::default();
         let mut patches = Vec::new();
-        let mut literals = |text: &str| -> Result<Selection<'a>, String> {
+        let mut literals = |text: &str, style: &Style| -> Result<Selection<'a>, String> {
             let leaf = index;
             index += 1;
-            let replacement = if eligible(text, kind) {
+            let editable = eligible(text, kind);
+            if let Some((view, name, slot)) = &mut preview {
+                let key = editable.then(|| format!("{name}#{slot}:{}:{leaf}", tag.start));
+                view.push(key.as_deref(), text, style, false);
+            }
+            let replacement = if editable {
                 (self.select)(tag.start, leaf, kind, part, text)?
             } else {
                 None
@@ -371,15 +385,22 @@ where
                     return Ok(());
                 };
                 let mut json_patches = Vec::new();
-                json(raw, 0, &mut dynamic, &mut |raw, text| {
-                    if let Some(replacement) = literals(text)? {
-                        json_patches.push((
-                            raw,
-                            serde_json::to_vec(replacement).map_err(|error| error.to_string())?,
-                        ));
-                    }
-                    Ok(())
-                })?;
+                styled_json(
+                    raw,
+                    0,
+                    &mut dynamic,
+                    &Style::default(),
+                    &mut |raw, text, style| {
+                        if let Some(replacement) = literals(text, style)? {
+                            json_patches.push((
+                                raw,
+                                serde_json::to_vec(replacement)
+                                    .map_err(|error| error.to_string())?,
+                            ));
+                        }
+                        Ok(())
+                    },
+                )?;
                 if !json_patches.is_empty() {
                     json_patches.sort_unstable_by_key(|(raw, _)| raw.as_ptr() as usize);
                     let mut rewritten = Vec::new();
@@ -398,7 +419,7 @@ where
                         bytes: nbt::encoded_string(rewritten)?,
                     });
                 }
-            } else if let Some(replacement) = literals(&text)? {
+            } else if let Some(replacement) = literals(&text, &Style::default())? {
                 if replacement.trim_start().starts_with(['"', '{', '[']) {
                     return Err(
                         "A legacy plain string cannot be replaced with a JSON component.".into(),
@@ -410,18 +431,28 @@ where
                 });
             }
         } else {
-            direct(tag, &mut dynamic, &mut |leaf, text| {
-                if let Some(replacement) = literals(text)? {
-                    patches.push(Patch {
-                        span: leaf.range(),
-                        bytes: nbt::encoded_string(replacement)?,
-                    });
-                }
-                Ok(())
-            })?;
+            styled_direct(
+                tag,
+                &mut dynamic,
+                &Style::default(),
+                &mut |leaf, text, style| {
+                    if let Some(replacement) = literals(text, style)? {
+                        patches.push(Patch {
+                            span: leaf.range(),
+                            bytes: nbt::encoded_string(replacement)?,
+                        });
+                    }
+                    Ok(())
+                },
+            )?;
+        }
+        if dynamic.unresolved
+            && let Some((view, _, _)) = preview
+        {
+            view.unresolved();
         }
         if !patches.is_empty() {
-            check_layout(kind, old, new, dynamic)?;
+            check_layout(kind, old, new, dynamic.unresolved || dynamic.font)?;
             self.patches.extend(patches);
         }
         Ok(())
@@ -467,6 +498,34 @@ struct JsonSlots<'a> {
     nbt: Option<&'a RawValue>,
     #[serde(borrow)]
     font: Option<&'a RawValue>,
+    #[serde(borrow)]
+    bold: Option<&'a RawValue>,
+}
+
+#[derive(Default)]
+struct ComponentFlags {
+    unresolved: bool,
+    font: bool,
+}
+
+impl JsonSlots<'_> {
+    fn style(&self, parent: &Style) -> Style {
+        Style {
+            font: self
+                .font
+                .and_then(|v| serde_json::from_str::<serde_json::Value>(v.get()).ok())
+                .and_then(|v| {
+                    v.as_str()
+                        .or_else(|| v.get("id")?.as_str())
+                        .map(str::to_owned)
+                })
+                .or_else(|| parent.font.clone()),
+            bold: self
+                .bold
+                .and_then(|v| serde_json::from_str(v.get()).ok())
+                .unwrap_or(parent.bold),
+        }
+    }
 }
 
 pub(crate) fn json<'a>(
@@ -475,6 +534,25 @@ pub(crate) fn json<'a>(
     dynamic: &mut bool,
     select: &mut impl FnMut(&'a str, &str) -> Result<(), String>,
 ) -> Result<(), String> {
+    let mut flags = ComponentFlags::default();
+    styled_json(
+        raw,
+        depth,
+        &mut flags,
+        &Style::default(),
+        &mut |raw, text, _| select(raw, text),
+    )?;
+    *dynamic |= flags.unresolved || flags.font;
+    Ok(())
+}
+
+fn styled_json<'a>(
+    raw: &'a RawValue,
+    depth: usize,
+    dynamic: &mut ComponentFlags,
+    style: &Style,
+    select: &mut impl FnMut(&'a str, &str, &Style) -> Result<(), String>,
+) -> Result<(), String> {
     if depth > 48 {
         return Err("Java text-component nesting exceeds the world-copy limit.".into());
     }
@@ -482,37 +560,52 @@ pub(crate) fn json<'a>(
     match raw.as_bytes().first() {
         Some(b'"') => {
             if let Ok(text) = serde_json::from_str::<String>(raw) {
-                select(raw, &text)?;
+                select(raw, &text, style)?;
             }
         }
         Some(b'{') => {
             let Ok(slots) = serde_json::from_str::<JsonSlots>(raw) else {
-                *dynamic = true;
+                dynamic.unresolved = true;
                 return Ok(());
             };
+            let style = slots.style(style);
             if slots.translate.is_some()
                 || slots.keybind.is_some()
                 || slots.score.is_some()
                 || slots.selector.is_some()
                 || slots.nbt.is_some()
             {
-                *dynamic = true;
+                dynamic.unresolved = true;
             } else if let Some(literal) = slots.text.filter(|t| t.get().starts_with('"')) {
-                json(literal, depth + 1, dynamic, select)?;
+                styled_json(literal, depth + 1, dynamic, &style, select)?;
             }
-            *dynamic |= slots.font.is_some();
-            if let Some(extra) = slots.extra.filter(|t| t.get().starts_with('[')) {
-                json(extra, depth + 1, dynamic, select)?;
+            dynamic.font |= slots.font.is_some();
+            if let Some(extra) = slots.extra.filter(|t| t.get().starts_with('['))
+                && let Ok(children) = serde_json::from_str::<Vec<&RawValue>>(extra.get())
+            {
+                for child in children {
+                    styled_json(child, depth + 2, dynamic, &style, select)?;
+                }
             }
         }
         Some(b'[') => {
             if let Ok(children) = serde_json::from_str::<Vec<&RawValue>>(raw) {
+                let first = children
+                    .first()
+                    .and_then(|raw| serde_json::from_str::<JsonSlots>(raw.get()).ok())
+                    .map(|v| v.style(style));
                 for child in children {
-                    json(child, depth + 1, dynamic, select)?;
+                    styled_json(
+                        child,
+                        depth + 1,
+                        dynamic,
+                        first.as_ref().unwrap_or(style),
+                        select,
+                    )?;
                 }
             }
         }
-        _ => *dynamic = true,
+        _ => dynamic.unresolved = true,
     }
     Ok(())
 }
@@ -522,15 +615,30 @@ pub(crate) fn direct(
     dynamic: &mut bool,
     select: &mut impl FnMut(Tag<'_>, &str) -> Result<(), String>,
 ) -> Result<(), String> {
+    let mut flags = ComponentFlags::default();
+    styled_direct(tag, &mut flags, &Style::default(), &mut |tag, text, _| {
+        select(tag, text)
+    })?;
+    *dynamic |= flags.unresolved || flags.font;
+    Ok(())
+}
+
+fn styled_direct(
+    tag: Tag<'_>,
+    dynamic: &mut ComponentFlags,
+    style: &Style,
+    select: &mut impl FnMut(Tag<'_>, &str, &Style) -> Result<(), String>,
+) -> Result<(), String> {
     match tag.ty {
         STRING => {
             if let Some(text) = tag.string() {
-                select(tag, &text)?;
+                select(tag, &text, style)?;
             }
         }
         COMPOUND => {
             let mut text = None;
             let mut extra = None;
+            let style = style.tag(tag);
             let mut resolved = true;
             for (key, member) in tag.compound() {
                 match key {
@@ -538,28 +646,36 @@ pub(crate) fn direct(
                     b"text" => resolved = false,
                     b"extra" if extra.is_none() => extra = Some(member),
                     b"extra" => {
-                        *dynamic = true;
+                        dynamic.unresolved = true;
                         extra = None;
                     }
                     b"translate" | b"keybind" | b"score" | b"selector" | b"nbt" => resolved = false,
-                    b"font" => *dynamic = true,
+                    b"font" => dynamic.font = true,
                     _ => {}
                 }
             }
-            *dynamic |= !resolved;
+            dynamic.unresolved |= !resolved;
             if resolved && let Some(literal) = text.filter(|tag| tag.ty == STRING) {
-                direct(literal, dynamic, select)?;
+                styled_direct(literal, dynamic, &style, select)?;
             }
             if let Some(extra) = extra.filter(|tag| tag.ty == LIST) {
-                direct(extra, dynamic, select)?;
+                for child in extra.list() {
+                    styled_direct(list_value(child), dynamic, &style, select)?;
+                }
             }
         }
         LIST => {
+            let first = tag.list().next().map(|v| style.tag(list_value(v)));
             for child in tag.list() {
-                direct(list_value(child), dynamic, select)?;
+                styled_direct(
+                    list_value(child),
+                    dynamic,
+                    first.as_ref().unwrap_or(style),
+                    select,
+                )?;
             }
         }
-        _ => *dynamic = true,
+        _ => dynamic.unresolved = true,
     }
     Ok(())
 }
@@ -646,6 +762,10 @@ impl Layout {
                 4
             } else if ch.is_ascii() {
                 7
+            } else if ('가'..='힣').contains(&ch) {
+                // Both legacy glyph sizes and the Unihex Hangul override
+                // advance by eight pixels for an unstyled syllable.
+                8
             } else {
                 12
             };

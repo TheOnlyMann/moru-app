@@ -4,6 +4,7 @@
 pub(crate) mod fields;
 pub(crate) mod nbt;
 pub mod pack;
+mod preview;
 mod region;
 mod snapshot;
 
@@ -81,6 +82,7 @@ pub struct UnsupportedChunk {
 
 #[derive(Debug, Serialize)]
 pub struct WorldScan {
+    pub data_version: i32,
     pub digest: String,
     pub world: String,
     pub regions: usize,
@@ -88,6 +90,7 @@ pub struct WorldScan {
     pub unsupported: Vec<UnsupportedChunk>,
     pub fields: Vec<WorldField>,
     pub empty_entities: Vec<String>,
+    pub preview: preview::Preview,
     pub pack: Option<pack::Report>,
 }
 
@@ -126,6 +129,7 @@ pub fn scan_selected(
 ) -> Result<WorldScan, String> {
     let snapshot = Snapshot::open(source)?;
     let mut result = WorldScan {
+        data_version: snapshot.version,
         digest: String::new(),
         world: snapshot
             .root
@@ -138,6 +142,7 @@ pub fn scan_selected(
         unsupported: Vec::new(),
         fields: Vec::new(),
         empty_entities: Vec::new(),
+        preview: preview::Preview::default(),
         pack: options
             .map(|opts| pack::Report::new(opts, &snapshot, external))
             .transpose()?,
@@ -195,6 +200,7 @@ pub fn scan_selected(
                         bytes,
                         contents,
                         snapshot.version,
+                        Some((&mut result.preview, &name, n)),
                         |start, leaf, kind, part, text| {
                             text_bytes += text.len();
                             if result.fields.len() >= MAX_FIELDS || text_bytes > MAX_TEXT_BYTES {
@@ -226,6 +232,20 @@ pub fn scan_selected(
         .collect();
     if let Some(pack) = &mut result.pack {
         result.fields = pack.finish(snapshot.pack_format)?;
+        result.preview = std::mem::take(&mut pack.preview);
+    }
+    result.preview.finish();
+    if !result.preview.surfaces.is_empty() {
+        let file = if let Some(pack) = &result.pack {
+            pack.open_verified()?
+        } else {
+            pack::embedded_pack(&snapshot)
+                .1
+                .and_then(|name| snapshot::open_read(&snapshot.root.join(name)).ok())
+        };
+        if let Some(file) = file {
+            result.preview.load_fonts(file);
+        }
     }
     Ok(result)
 }
@@ -272,11 +292,14 @@ pub fn copy_reviewed(
             let Chunk::Nbt { compression, bytes } = chunk else {
                 return Err(NOT_REVIEWED.into());
             };
-            let patches =
-                fields::visit(bytes, contents, snapshot.version, |start, leaf, _, _, _| {
-                    Ok(leaves.remove(&(start, leaf)))
-                })
-                .map_err(|error| scoped(relative, error))?;
+            let patches = fields::visit(
+                bytes,
+                contents,
+                snapshot.version,
+                None,
+                |start, leaf, _, _, _| Ok(leaves.remove(&(start, leaf))),
+            )
+            .map_err(|error| scoped(relative, error))?;
             if !leaves.is_empty() {
                 return Err(NOT_REVIEWED.into());
             }

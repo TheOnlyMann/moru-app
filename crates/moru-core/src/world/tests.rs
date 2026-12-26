@@ -1813,3 +1813,308 @@ tellraw @s {"text":"---->"}
     assert!(function.contains(r#"\"Keep\""#) && function.contains("---->"));
     assert!(!function.contains("fallback") && !function.contains("Go now"));
 }
+
+#[test]
+fn preview_groups_faces_and_pages_and_keeps_fonts_out_of_commands() {
+    use crate::archive::{NewMember, write_zip};
+    let world = World::new();
+    let files = [
+        (
+            "pack.mcmeta",
+            r#"{"pack":{"pack_format":55,"description":"Preview"}}"#,
+        ),
+        ("assets/demo/lang/en_us.json", r#"{"quest.label":"Enter"}"#),
+        (
+            "assets/demo/font/menu.json",
+            r#"{"providers":[{"type":"reference","id":"demo:icons"}]}"#,
+        ),
+        (
+            "assets/demo/font/icons.json",
+            r#"{"providers":[{"type":"space","advances":{"A":5}},{"type":"reference","id":"demo:menu"}]}"#,
+        ),
+        ("assets/demo/font/unused.json", r#"{"providers":[]}"#),
+    ];
+    let members = files
+        .iter()
+        .map(|(name, text)| NewMember {
+            name,
+            data: text.as_bytes(),
+            deflate: true,
+        })
+        .collect::<Vec<_>>();
+    world.file("resources.zip", &write_zip(&members).unwrap());
+    let sign = compound(&[
+        named(8, "id", string("minecraft:sign")),
+        named(
+            10,
+            "front_text",
+            compound(&[named(
+                9,
+                "messages",
+                list(
+                    10,
+                    &[
+                        compound(&[
+                            named(8, "font", string("demo:menu")),
+                            named(8, "text", string("First")),
+                            named(
+                                9,
+                                "extra",
+                                list(10, &[compound(&[named(8, "text", string("Second"))])]),
+                            ),
+                        ]),
+                        compound(&[named(8, "text", string(" - "))]),
+                    ],
+                ),
+            )]),
+        ),
+        named(
+            10,
+            "back_text",
+            compound(&[named(9, "messages", list(8, &[string(""), string("Back")]))]),
+        ),
+    ]);
+    let lectern = compound(&[
+        named(8, "id", string("minecraft:lectern")),
+        named(
+            10,
+            "Book",
+            compound(&[
+                named(8, "id", string("minecraft:written_book")),
+                named(
+                    10,
+                    "components",
+                    compound(&[named(
+                        10,
+                        "minecraft:written_book_content",
+                        compound(&[named(
+                            9,
+                            "pages",
+                            list(8, &[string("Page 1"), string("Page 2")]),
+                        )]),
+                    )]),
+                ),
+            ]),
+        ),
+    ]);
+    let chunk = root(&compound(&[named(
+        9,
+        "block_entities",
+        list(10, &[sign, lectern]),
+    )]));
+    world.file(TERRAIN, &anvil(&[(0, 2, &chunk)]));
+    let commands = r#"setblock 1 2 3 oak_sign{front_text:{messages:["",{translate:"quest.label",font:"demo:menu"},"",""]}}
+tellraw @a {text:"Caption",font:"demo:menu",click_event:{action:"run_command",command:'/tellraw @s "Separate"'}}
+"#;
+    world.file(
+        "datapacks/test/data/demo/function/a.mcfunction",
+        commands.as_bytes(),
+    );
+    for scan in [
+        scan(&world.source).unwrap(),
+        scan_with_pack(&world.source, options(true)).unwrap(),
+    ] {
+        let preview = &scan.preview;
+        assert_eq!(preview.fonts.len(), 2);
+        let surface = |source| {
+            let id = pick(&scan, source, "").id;
+            preview
+                .surfaces
+                .iter()
+                .find(|s| s.runs.iter().any(|r| r.key.as_ref() == Some(&id)))
+                .unwrap()
+        };
+        let face = surface("First");
+        assert_eq!(face.runs.len(), 3);
+        assert_eq!(face.runs[1].font.as_deref(), Some("demo:menu"));
+        assert_eq!(face.runs[2].text, " - ");
+        assert_eq!(face.runs[2].line, 1);
+        assert_eq!(surface("Back").part, 2);
+        assert_eq!(surface("Back").runs[0].line, 1);
+        assert_eq!(surface("Page 1").part, 1);
+        assert_eq!(surface("Page 2").part, 2);
+        if scan.pack.is_some() {
+            let separate = pick(&scan, "Separate", "").id;
+            assert!(
+                preview
+                    .surfaces
+                    .iter()
+                    .flat_map(|s| &s.runs)
+                    .all(|r| r.key.as_ref() != Some(&separate))
+            );
+            assert_eq!(
+                surface("Caption").runs[0].font.as_deref(),
+                Some("demo:menu")
+            );
+        }
+    }
+    let existing = scan_with_pack(&world.source, options(false)).unwrap();
+    let sign = &existing.preview.surfaces[0];
+    assert_eq!(sign.kind, FieldKind::Sign);
+    assert_eq!(sign.runs[0].line, 1);
+    assert_eq!(sign.runs[0].key.as_deref(), Some("quest.label"));
+    assert_eq!(sign.runs[0].font.as_deref(), Some("demo:menu"));
+}
+
+#[test]
+fn preview_inherits_array_style_and_separates_dynamic_lines() {
+    let world = World::new();
+    let sign = compound(&[
+        named(8, "id", string("minecraft:sign")),
+        named(
+            8,
+            "Text1",
+            string(r#"[{"text":"","font":"demo:menu"},{"text":"Top"}]"#),
+        ),
+        named(8, "Text2", string(r#"{"selector":"@s"}"#)),
+        named(
+            8,
+            "Text3",
+            string(r#"{"text":"Bottom","extra":[{"text":"X","font":"demo:other"},{"text":"Y"}]}"#),
+        ),
+    ]);
+    let chunk = root(&compound(&[named(9, "block_entities", list(10, &[sign]))]));
+    world.file(TERRAIN, &anvil(&[(0, 2, &chunk)]));
+    world.file(
+        "datapacks/demo/data/demo/function/start.mcfunction",
+        br#"tellraw @s [{text:"",font:{id:"demo:menu"}},{text:"Talk"}]"#,
+    );
+    for scan in [
+        scan(&world.source).unwrap(),
+        scan_with_pack(&world.source, options(true)).unwrap(),
+    ] {
+        let meta = serde_json::to_value(&scan.preview).unwrap();
+        let find = |name| {
+            let key = pick(&scan, name, "").id;
+            meta["surfaces"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find_map(|s| {
+                    s["runs"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .find(|run| run["key"] == key)
+                        .map(|run| (s, run))
+                })
+                .unwrap()
+        };
+        assert_eq!(find("Top").1["font"], "demo:menu");
+        assert_eq!(find("Top").0["dynamic"], true);
+        assert_eq!(find("X").1["font"], "demo:other");
+        assert!(find("Y").1["font"].is_null());
+        if scan.pack.is_some() {
+            assert_eq!(find("Talk").1["font"], "demo:menu");
+        }
+    }
+}
+
+#[test]
+fn preview_font_fallback_preserves_custom_providers_and_source() {
+    let font = "assets/demo/font/menu.json";
+    let original =
+        r#"{"note":"keep","providers":[{"type":"space","advances":{"A":3},"extra":42}]}"#;
+    for (data_version, force) in [(3337, false), (4325, false), (4325, true)] {
+        let world = World::new();
+        version(&world, data_version);
+        let bytes = datapack_zip(&[
+            (font, original),
+            ("assets/demo/font/unrelated.json", r#"{"providers":[]}"#),
+            ("assets/demo/lang/en_us.json", r#"{"quest.label":"Enter"}"#),
+        ]);
+        world.file("resources.zip", &bytes);
+        world.file(
+            "datapacks/test/data/demo/functions/a.mcfunction",
+            br#"tellraw @a {"translate":"quest.label","font":"demo:menu"}"#,
+        );
+        let scan = scan_with_pack(&world.source, options(force)).unwrap();
+        assert!(scan.preview.editable_fonts.contains("demo:menu"));
+        let change = pick(&scan, "Enter", "입장");
+        let export = |ids: &[String]| {
+            pack::export_with_fonts(
+                &world.source,
+                &scan,
+                &world.output,
+                std::slice::from_ref(&change),
+                ids,
+            )
+        };
+        for bad in ["demo:unrelated", "minecraft:default", "demo:../escape"] {
+            assert!(export(&[bad.into()]).is_err());
+        }
+        let root = export(&["demo:menu".into()]).unwrap();
+        let patched: serde_json::Value = serde_json::from_slice(&member(&root, font)).unwrap();
+        assert_eq!(patched["note"], "keep");
+        assert_eq!(patched["providers"][0]["extra"], 42);
+        assert_eq!(
+            patched["providers"][1]["type"],
+            if data_version >= 3463 {
+                "reference"
+            } else {
+                "legacy_unicode"
+            }
+        );
+        assert_eq!(fs::read(world.source.join("resources.zip")).unwrap(), bytes);
+        let translated: serde_json::Value =
+            serde_json::from_slice(&member(&root, "assets/demo/lang/ko_kr.json")).unwrap();
+        assert_eq!(translated["quest.label"], "입장");
+    }
+}
+
+#[test]
+fn preview_uses_indexed_font_before_jar_stub_and_keeps_pack_priority() {
+    let world = World::sample();
+    let mut result = scan(&world.source).unwrap();
+    let p = &mut result.preview;
+    p.load_client_fonts(&world.source, 4556);
+    assert!(p.client.is_none());
+    let root = "assets/minecraft/font/default.json";
+    let pack = datapack_zip(&[(
+        root,
+        r#"{"providers":[{"type":"space","advances":{"A":3}}]}"#,
+    )]);
+    world.file("resources.zip", &pack);
+    p.load_fonts(fs::File::open(world.source.join("resources.zip")).unwrap());
+    let jar = datapack_zip(&[
+        ("version.json", r#"{"world_version":4556}"#),
+        (
+            root,
+            r#"{"providers":[{"type":"reference","id":"minecraft:include/unifont"}]}"#,
+        ),
+        (
+            "assets/minecraft/font/include/unifont.json",
+            r#"{"providers":[]}"#,
+        ),
+    ]);
+    world.file("versions/1.21.10/1.21.10.jar", &jar);
+    world.file(
+        "versions/1.21.10/1.21.10.json",
+        br#"{"assetIndex":{"id":"27"}}"#,
+    );
+    world.file(
+        "assets/indexes/27.json",
+        br#"{"objects":{
+        "minecraft/font/include/unifont.json":{"hash":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"},
+        "minecraft/font/unifont.zip":{"hash":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}
+    }}"#,
+    );
+    world.file(
+        "assets/objects/aa/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        br#"{"providers":[{"type":"unihex","hex_file":"minecraft:font/unifont.zip"}]}"#,
+    );
+    world.file(
+        "assets/objects/bb/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        &datapack_zip(&[("font.hex", "AC00:11111111111111111111111111111111")]),
+    );
+    p.load_client_fonts(&world.source, 4900);
+    assert_eq!(p.client.as_ref().unwrap().data_version, 4556);
+    assert_eq!(p.fonts["minecraft:default"][0]["type"], "space");
+    assert_eq!(p.fonts["minecraft:default"][1]["type"], "reference");
+    assert_eq!(p.fonts["minecraft:include/unifont"][0]["type"], "unihex");
+    assert!(p.assets.contains_key("minecraft:font/unifont.zip"));
+    for (kind, n) in [(FieldKind::Sign, 11), (FieldKind::HangingSign, 7)] {
+        assert!(super::fields::check_suggestion(kind, "A", &"가".repeat(n)).is_ok());
+        assert!(super::fields::check_suggestion(kind, "A", &"가".repeat(n + 1)).is_err());
+    }
+}

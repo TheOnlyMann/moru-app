@@ -85,7 +85,20 @@ impl Workbench {
             {
                 return Err("The QA host can only scan its configured fixture.".into());
             }
-            let scan = Arc::new(world::scan_selected(&path, pack, external)?);
+            let mut scan = world::scan_selected(&path, pack, external)?;
+            if !matches!(this.0.environment, Environment::Portable { .. }) {
+                #[cfg(windows)]
+                let root = std::env::var_os("APPDATA").map(|p| PathBuf::from(p).join(".minecraft"));
+                #[cfg(target_os = "macos")]
+                let root =
+                    std::env::home_dir().map(|p| p.join("Library/Application Support/minecraft"));
+                #[cfg(not(any(windows, target_os = "macos")))]
+                let root = std::env::home_dir().map(|p| p.join(".minecraft"));
+                if let Some(root) = root {
+                    scan.preview.load_client_fonts(&root, scan.data_version);
+                }
+            }
+            let scan = Arc::new(scan);
             *lock(&this.0.world_source) = Some(WorldSelection {
                 path,
                 scan: Arc::clone(&scan),
@@ -160,6 +173,7 @@ impl Workbench {
         &self,
         digest: String,
         changes: Vec<WorldChange>,
+        fonts: Option<Vec<String>>,
     ) -> Result<Option<String>, String> {
         let _lease = self.lease("world-copy", None)?;
         let WorldSelection { path, scan } = self.world_selection(&digest)?;
@@ -168,7 +182,15 @@ impl Workbench {
         };
         blocking(move || {
             let output = if scan.pack.is_some() {
-                world::pack::export(&path, &scan, &parent, &changes)?
+                world::pack::export_with_fonts(
+                    &path,
+                    &scan,
+                    &parent,
+                    &changes,
+                    fonts.as_deref().unwrap_or_default(),
+                )?
+            } else if fonts.is_some_and(|f| !f.is_empty()) {
+                return Err("world-pack-invalid: Font edits require resource pack mode.".into());
             } else {
                 world::copy_reviewed(&path, &digest, &parent, &changes)?
             };

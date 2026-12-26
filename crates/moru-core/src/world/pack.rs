@@ -68,6 +68,8 @@ pub struct Report {
     pub missing: Vec<String>,
     pub extracted: usize,
     #[serde(skip)]
+    pub(super) preview: super::preview::Preview,
+    #[serde(skip)]
     plan: Plan,
 }
 
@@ -132,6 +134,21 @@ fn language_path(namespace: &str, locale: &str) -> String {
     format!("assets/{namespace}/lang/{locale}.json")
 }
 
+pub(super) fn embedded_pack(snapshot: &Snapshot) -> (&'static str, Option<&'static str>) {
+    // https://launchercontent.mojang.com/v2/javaPatchNotes/4ace2852c44a19e2849d481ba3d816ca5f0b4c97f13aa91641e41398d2ba03bf.json
+    // Java 26.1 moved resources.zip into resourcepacks/. Check the other
+    // location too, for saves carried forward without a full migration.
+    let (preferred, alternate) = if snapshot.version >= 4786 {
+        (MODERN, PACK)
+    } else {
+        (PACK, MODERN)
+    };
+    let embedded = [preferred, alternate]
+        .into_iter()
+        .find(|name| snapshot.paths().any(|path| path == Path::new(name)));
+    (preferred, embedded)
+}
+
 impl Report {
     pub(super) fn new(
         options: Options,
@@ -158,17 +175,7 @@ impl Report {
         {
             return Err(INVALID.into());
         }
-        // https://launchercontent.mojang.com/v2/javaPatchNotes/4ace2852c44a19e2849d481ba3d816ca5f0b4c97f13aa91641e41398d2ba03bf.json
-        // Java 26.1 moved resources.zip into resourcepacks/. Check the other
-        // location too, for saves carried forward without a full migration.
-        let (preferred, alternate) = if snapshot.version >= 4786 {
-            (MODERN, PACK)
-        } else {
-            (PACK, MODERN)
-        };
-        let embedded = [preferred, alternate]
-            .into_iter()
-            .find(|name| snapshot.paths().any(|path| path == Path::new(name)));
+        let (preferred, embedded) = embedded_pack(snapshot);
         let input = external
             .as_deref()
             .and_then(Path::file_name)
@@ -184,6 +191,7 @@ impl Report {
             references: BTreeMap::new(),
             missing: Vec::new(),
             extracted: 0,
+            preview: super::preview::Preview::default(),
             plan: Plan {
                 modern_components: snapshot.version >= 4298,
                 ..Plan::default()
@@ -209,7 +217,7 @@ impl Report {
         self.open_verified().map(drop)
     }
 
-    fn open_verified(&self) -> Result<Option<File>, String> {
+    pub(super) fn open_verified(&self) -> Result<Option<File>, String> {
         let Some(path) = &self.plan.input else {
             return Ok(None);
         };
@@ -633,8 +641,27 @@ pub fn export(
     parent: &Path,
     changes: &[WorldChange],
 ) -> Result<PathBuf, String> {
+    export_with_fonts(source, scan, parent, changes, &[])
+}
+
+pub fn export_with_fonts(
+    source: &Path,
+    scan: &WorldScan,
+    parent: &Path,
+    changes: &[WorldChange],
+    fonts: &[String],
+) -> Result<PathBuf, String> {
     let pack = scan.pack.as_ref().ok_or(NOT_REVIEWED)?;
     let languages = pack.reviewed(scan, changes)?;
+    let mut font_paths = BTreeSet::new();
+    for id in fonts {
+        let (ns, name) = id.split_once(':').ok_or(NOT_REVIEWED)?;
+        if !scan.preview.editable_fonts.contains(id)
+            || !font_paths.insert(format!("assets/{ns}/font/{name}.json"))
+        {
+            return Err(NOT_REVIEWED.into());
+        }
+    }
     let snapshot = Snapshot::open(source)?;
     let destination = snapshot.destination(parent)?;
     let stage = tempfile::Builder::new()
@@ -650,7 +677,31 @@ pub fn export(
         let mut archive = ZipArchive::new(&mut file).map_err(detail)?;
         for index in 0..archive.len() {
             let entry = archive.by_index(index).map_err(detail)?;
-            if !languages.contains_key(entry.name().map_err(detail)?.as_ref()) {
+            let path = entry.name().map_err(detail)?;
+            if font_paths.remove(path.as_ref()) {
+                // Re-read the verified original. Preview providers omit fields
+                // that must survive round trips (including pack extensions).
+                let path = path.into_owned();
+                let options = entry.options();
+                let mut bytes = Vec::new();
+                entry
+                    .take(512 * 1024 + 1)
+                    .read_to_end(&mut bytes)
+                    .map_err(detail)?;
+                if bytes.len() > 512 * 1024 {
+                    return Err(INVALID.into());
+                }
+                let mut font: serde_json::Value = serde_json::from_slice(&bytes).map_err(detail)?;
+                let providers = font["providers"].as_array_mut().ok_or(INVALID)?;
+                providers.push(if scan.data_version >= 3463 {
+                    serde_json::json!({"type":"reference","id":"minecraft:default"})
+                } else {
+                    serde_json::json!({"type":"legacy_unicode","sizes":"minecraft:font/glyph_sizes.bin",
+                        "template":"minecraft:font/unicode_page_%s.png"})
+                });
+                writer.start_file(path, options).map_err(detail)?;
+                serde_json::to_writer_pretty(&mut writer, &font).map_err(detail)?;
+            } else if !languages.contains_key(path.as_ref()) {
                 writer.raw_copy_file(entry).map_err(detail)?;
             }
         }
@@ -658,6 +709,9 @@ pub fn export(
         if fingerprint(&mut file)? != pack.plan.fingerprint {
             return Err(NOT_REVIEWED.into());
         }
+    }
+    if !font_paths.is_empty() {
+        return Err(NOT_REVIEWED.into());
     }
     if !pack.existing {
         writer

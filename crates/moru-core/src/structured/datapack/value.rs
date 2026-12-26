@@ -29,7 +29,7 @@ pub(super) enum Kind {
 
 #[derive(Clone, Copy)]
 pub(super) struct Value<'a> {
-    raw: &'a str,
+    pub(super) raw: &'a str,
     syntax: Syntax,
     pub(super) start: usize,
     pub(super) kind: Kind,

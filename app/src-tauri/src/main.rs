@@ -160,7 +160,7 @@ commands! {
     picture_save(id:Uuid,token:Uuid) -> Option<String>;
     world_scan(pack:Option<moru_core::world::pack::Options>) -> Option<Arc<WorldScan>>;
     world_translate(digest:String,source:String,target:String,model:String) -> WorldProposal;
-    world_copy(digest:String,changes:Vec<WorldChange>) -> Option<String>;
+    world_copy(digest:String,changes:Vec<WorldChange>,fonts:Option<Vec<String>>) -> Option<String>;
     save_settings(settings: Settings) -> Settings;
     set_provider_key(provider: String, key: String) -> ();
     set_custom_server(url: String, key: Option<String>) -> Settings;

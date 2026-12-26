@@ -207,6 +207,10 @@ moru.gg, whose mod page shows the count.
     `"Hello, $(name)!"` becomes `"Hello, %1$s!"` with the variable kept in the command's `with` list.
     Whole components built at runtime, continued commands and `say` stay unchanged.
     Check the copy in-game for layout and progression.
+  - Open **Preview** on a review row to compare both versions of a book page or sign face as you type. The review flags
+    missing or unverified Hangul glyphs in custom fonts. It reads local Java client fonts and indicates version mismatches
+    or estimated widths. In resource pack mode, you can add a fallback for missing characters across all uses of a font.
+    Use **Check in Minecraft** to copy a sample command for a test world with the same game version and packs.
 - `/pictures` (beta): choose a static PNG, set text boxes by hand or let a vision model read them in one call, and save the
   result as a separate ZIP to enable above the original resource pack. Masked redraw is a separate, confirmed step. Both keep
   the original size and every pixel outside the chosen regions.

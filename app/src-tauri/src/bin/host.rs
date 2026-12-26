@@ -221,6 +221,7 @@ enum Command {
     WorldCopy {
         digest: String,
         changes: Vec<WorldChange>,
+        fonts: Option<Vec<String>>,
     },
     SaveSettings {
         settings: Settings,
@@ -538,7 +539,11 @@ async fn dispatch(backend: Workbench, command: Command, reply: Reply) {
             target,
             model,
         } => reply.finish(backend.world_translate(digest, source, target, model).await),
-        WorldCopy { digest, changes } => reply.finish(backend.world_copy(digest, changes).await),
+        WorldCopy {
+            digest,
+            changes,
+            fonts,
+        } => reply.finish(backend.world_copy(digest, changes, fonts).await),
         SaveSettings { settings } => reply.finish(backend.save_settings(settings).await),
         SetProviderKey { provider, key } => {
             reply.finish(backend.set_provider_key(provider, key).await)

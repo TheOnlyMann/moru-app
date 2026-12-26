@@ -46,6 +46,9 @@ impl<'a> Tag<'a> {
             .flatten()
     }
 
+    pub fn boolean(self) -> Option<bool> {
+        (self.ty == 1).then(|| self.bytes[0] != 0)
+    }
     pub fn double(self) -> Option<f64> {
         (self.ty == 6).then(|| f64::from_be_bytes(self.bytes.try_into().expect("double tag")))
     }

@@ -2,6 +2,7 @@ use super::*;
 use crate::world::{
     fields::{Codec, list_value},
     nbt::{self, COMPOUND, LIST, STRING},
+    preview::Style,
 };
 use datapack::world::Source;
 
@@ -14,6 +15,7 @@ impl Report {
         contents: Contents,
         version: i32,
     ) -> Result<(), String> {
+        self.preview.reset();
         let mut edits = Components {
             pack: self,
             patches: Vec::new(),
@@ -26,6 +28,7 @@ impl Report {
             version,
             true,
             |object, parent, tag, codec, kind, part| {
+                edits.pack.preview.begin(object.start, kind, part);
                 edits.pack.plan.scenes.block(path, slot, object, kind, part);
                 if let Codec::BookName { modern } = codec {
                     return edits.book_name(tag, modern);
@@ -38,7 +41,7 @@ impl Report {
                     };
                     return edits.encoded(tag, input, kind);
                 }
-                edits.direct(parent, tag, kind)
+                edits.direct(parent, tag, kind, &Style::default())
             },
         )?;
         if !edits.patches.is_empty() {
@@ -61,6 +64,9 @@ impl Report {
         kind: FieldKind,
     ) -> Result<Vec<Patch>, String> {
         let mut patches = Vec::new();
+        if matches!(input, Source::Function(_) | Source::Block) {
+            self.preview.reset();
+        }
         let mut previous: Option<(usize, String, &str, String)> = None;
         datapack::world::visit(
             source,
@@ -77,6 +83,22 @@ impl Report {
                     _ if site.clicked => FieldKind::Language,
                     _ => kind,
                 };
+                let style = Style {
+                    font: site.font.map(str::to_owned),
+                    bold: site.bold,
+                };
+                if !site.clicked && matches!(input, Source::Function(_) | Source::Block) {
+                    let part = site
+                        .row
+                        .map(|(side, n)| n as u16 + if side == "back" { 4 } else { 0 });
+                    self.preview.begin(site.line, kind, part);
+                }
+                if site.dynamic {
+                    if !site.clicked {
+                        self.preview.unresolved();
+                    }
+                    return Ok(());
+                }
                 let (key, args) = if reference {
                     self.reference(text)?;
                     (text.to_owned(), Vec::new())
@@ -96,10 +118,12 @@ impl Report {
                     (self.insert_literal(kind, template)?, args)
                 } else {
                     let Some(key) = self.literal(text, kind)? else {
+                        self.preview.push(None, text, &style, site.clicked);
                         return Ok(());
                     };
                     (key, Vec::new())
                 };
+                self.preview.push(Some(&key), text, &style, site.clicked);
                 if let Some(target) = site.title_target {
                     if let Some((line, other, role, prior)) = &previous
                         && *line + 1 == site.line
@@ -222,7 +246,7 @@ impl Components<'_> {
                 .or_else(|| tags.get(b"custom_name"))
             {
                 return if modern {
-                    self.direct(tags, name, kind)
+                    self.direct(tags, name, kind, &Style::default())
                 } else {
                     self.encoded(name, Source::Json, kind)
                 };
@@ -301,13 +325,41 @@ impl Components<'_> {
         Ok(())
     }
 
-    fn direct(&mut self, parent: Tag<'_>, tag: Tag<'_>, kind: FieldKind) -> Result<(), String> {
+    fn visible(
+        &mut self,
+        text: &str,
+        kind: FieldKind,
+        style: &Style,
+    ) -> Result<Option<String>, String> {
+        let key = self.pack.literal(text, kind)?;
+        self.pack.preview.push(key.as_deref(), text, style, false);
+        Ok(key)
+    }
+
+    fn direct(
+        &mut self,
+        parent: Tag<'_>,
+        tag: Tag<'_>,
+        kind: FieldKind,
+        style: &Style,
+    ) -> Result<(), String> {
         match tag.ty {
             COMPOUND => {
+                let style = style.tag(tag);
+                if [b"selector".as_slice(), b"score", b"keybind", b"nbt"]
+                    .iter()
+                    .any(|key| tag.get(key).is_some())
+                {
+                    self.pack.preview.unresolved();
+                }
                 if let Some(key) = tag.get(b"translate").and_then(Tag::string) {
                     self.pack.reference(&key)?;
+                    self.pack.preview.push(Some(&key), "", &style, false);
                     if let Some(args) = tag.get(b"with") {
-                        self.direct(tag, args, kind)?;
+                        self.pack.preview.unresolved();
+                        for child in args.list() {
+                            self.direct(args, list_value(child), kind, &style)?;
+                        }
                     }
                 } else if [
                     b"type".as_slice(),
@@ -320,7 +372,7 @@ impl Components<'_> {
                 .all(|key| tag.get(key).is_none())
                     && let Some(literal) = tag.get(b"text")
                     && let Some(value) = literal.string()
-                    && let Some(key) = self.pack.literal(&value, kind)?
+                    && let Some(key) = self.visible(&value, kind, &style)?
                 {
                     // Replace the named TAG_String "text", keeping all siblings.
                     self.patches.push(Patch {
@@ -329,7 +381,9 @@ impl Components<'_> {
                     });
                 }
                 if let Some(extra) = tag.get(b"extra").filter(|v| v.ty == LIST) {
-                    self.direct(tag, extra, kind)?;
+                    for child in extra.list() {
+                        self.direct(extra, list_value(child), kind, &style)?;
+                    }
                 }
                 if let Some(click) = tag.get(b"click_event")
                     && click.get(b"action").and_then(Tag::string).as_deref() == Some("run_command")
@@ -340,13 +394,18 @@ impl Components<'_> {
                 }
             }
             LIST => {
+                let inherited = tag
+                    .list()
+                    .next()
+                    .map(|first| style.tag(list_value(first)))
+                    .unwrap_or_default();
                 for child in tag.list() {
-                    self.direct(tag, list_value(child), kind)?;
+                    self.direct(tag, list_value(child), kind, &inherited)?;
                 }
             }
             STRING => {
                 if let Some(text) = tag.string()
-                    && let Some(key) = self.pack.literal(&text, kind)?
+                    && let Some(key) = self.visible(&text, kind, style)?
                 {
                     self.string(parent, tag, &key)?;
                 }

@@ -20,6 +20,9 @@ pub(crate) struct Site<'a> {
     pub category: &'static str,
     pub macro_line: bool,
     pub clicked: bool,
+    pub dynamic: bool,
+    pub font: Option<&'a str>,
+    pub bold: bool,
     pub coords: Option<[&'a str; 3]>,
     pub row: Option<(&'static str, usize)>,
     pub title_target: Option<&'a str>,
@@ -52,6 +55,9 @@ pub(crate) fn visit(
         category: "",
         macro_line: false,
         clicked: matches!(input, Source::Click),
+        dynamic: false,
+        font: None,
+        bold: false,
         coords: None,
         row: None,
         title_target: None,
@@ -227,8 +233,39 @@ fn children(value: Value<'_>) -> Result<Vec<Value<'_>>, String> {
     Ok(values)
 }
 
+fn style(value: Value<'_>) -> Result<(Option<std::borrow::Cow<'_, str>>, Option<bool>), String> {
+    let [font, bold] = value.fields(["font", "bold"])?;
+    let font = match font {
+        Some(v) if v.kind == Kind::Object => v.fields(["id"])?[0],
+        other => other,
+    };
+    Ok((
+        font.map(|v| v.text()).transpose()?.flatten(),
+        bold.map(|v| matches!(v.raw, "true" | "1b" | "1B" | "1")),
+    ))
+}
+
+// An array used as one component inherits its first child's style.
+// Siblings in extra/with inherit from the parent instead.
+fn children_or_single(value: Value<'_>, site: Site<'_>, emit: &mut Emit<'_>) -> Result<(), String> {
+    if value.kind == Kind::List {
+        for child in children(value)? {
+            component(child, site, emit)?;
+        }
+        Ok(())
+    } else {
+        component(value, site, emit)
+    }
+}
+
 fn component(value: Value<'_>, site: Site<'_>, emit: &mut Emit<'_>) -> Result<(), String> {
-    let mut entry = |slot: Value<'_>, reference, named| -> Result<(), String> {
+    fn entry(
+        slot: Value<'_>,
+        reference: bool,
+        named: bool,
+        site: Site<'_>,
+        emit: &mut Emit<'_>,
+    ) -> Result<(), String> {
         if let Some(text) = slot.text()? {
             if site.macro_line && reference && text.contains("$(") {
                 return Ok(());
@@ -236,9 +273,9 @@ fn component(value: Value<'_>, site: Site<'_>, emit: &mut Emit<'_>) -> Result<()
             emit(&text, reference, slot.range(), named, site)?;
         }
         Ok(())
-    };
+    }
     match value.kind {
-        Kind::String => entry(value, false, false)?,
+        Kind::String => entry(value, false, false, site, emit)?,
         Kind::Object => {
             let [
                 literal,
@@ -267,20 +304,41 @@ fn component(value: Value<'_>, site: Site<'_>, emit: &mut Emit<'_>) -> Result<()
                 "click_event",
                 "clickEvent",
             ])?;
+            let (font, bold) = style(value)?;
+            let site = Site {
+                font: font.as_deref().or(site.font),
+                bold: bold.unwrap_or(site.bold),
+                ..site
+            };
+            if [score, selector, bind, nbt, args]
+                .iter()
+                .any(Option::is_some)
+            {
+                emit(
+                    "",
+                    false,
+                    value.range(),
+                    false,
+                    Site {
+                        dynamic: true,
+                        ..site
+                    },
+                )?;
+            }
             if let Some(key) = key {
-                entry(key, true, false)?;
+                entry(key, true, false, site, emit)?;
                 if let Some(args) = args {
-                    component(args, site, emit)?;
+                    children_or_single(args, site, emit)?;
                 }
             } else if let Some(text) = literal
                 && [ty, score, selector, bind, nbt, args, fallback]
                     .iter()
                     .all(Option::is_none)
             {
-                entry(text, false, true)?;
+                entry(text, false, true, site, emit)?;
             }
             if let Some(extra) = extra {
-                component(extra, site, emit)?;
+                children_or_single(extra, site, emit)?;
             }
             // Only the command's displayed argument is a translation target.
             // Never interpret open_url, suggest_command, or arbitrary values.
@@ -299,6 +357,8 @@ fn component(value: Value<'_>, site: Site<'_>, emit: &mut Emit<'_>) -> Result<()
                         source: &layer.text,
                         map: SourceMap::Nested(&layer),
                         clicked: true,
+                        font: None,
+                        bold: false,
                         depth: site.depth + 1,
                         title_target: None,
                         ..site
@@ -309,8 +369,18 @@ fn component(value: Value<'_>, site: Site<'_>, emit: &mut Emit<'_>) -> Result<()
             }
         }
         Kind::List => {
-            for child in children(value)? {
-                component(child, site, emit)?;
+            let children = children(value)?;
+            let (font, bold) = match children.first() {
+                Some(first) if first.kind == Kind::Object => style(*first)?,
+                _ => (None, None),
+            };
+            let inherited = Site {
+                font: font.as_deref().or(site.font),
+                bold: bold.unwrap_or(site.bold),
+                ..site
+            };
+            for child in children {
+                component(child, inherited, emit)?;
             }
         }
         Kind::Other => {}

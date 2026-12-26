@@ -6,6 +6,8 @@
   import type { WorkbenchState } from './state.svelte';
   import { isEdited, maxUnits, worldChanges, worldReviewRows, worldText, type WorldProposal, type WorldReviewRow, type WorldScan } from './worldCopy';
   import Window from './Window.svelte';
+  import WorldPreview from './WorldPreview.svelte';
+  import { fontIssues, fontLookup, indexSurfaces, loadFonts } from './worldPreview';
 
   let { wb, close }: { wb: WorkbenchState; close: () => void } = $props();
   const id = $props.id();
@@ -37,6 +39,58 @@
   let shown = $derived(rows.slice(page * pageSize, (page + 1) * pageSize));
   let unsupported = $derived(scan?.unsupported.reduce((sum, chunk) => sum + chunk.count, 0) ?? 0);
   let errorTitle = $derived(errorLabel(problem));
+  let active = $state<string | null>(null);
+  let occurrence = $state(0);
+  let fonts = $state.raw<string[]>([]);
+  let loaded = $state.raw<Awaited<ReturnType<typeof loadFonts>>>();
+  let sourceLookup = $derived(fontLookup(scan?.preview?.fonts, loaded));
+  let lookup = $derived(fontLookup(scan?.preview?.fonts, loaded, fonts,
+    (scan?.data_version ?? 0) < 3463 ? 'minecraft:uniform' : 'minecraft:default'));
+  let surfaces = $derived(indexSurfaces(scan?.preview));
+  let byId = $derived(new Map(rows.map((row) => [row.field.id, row])));
+  let warnings = $derived.by(() => {
+    const found = new Map<string, string[]>();
+    if (!loaded) return found;
+    for (const [key, uses] of surfaces) {
+      const row = byId.get(key);
+      if (!row || !isEdited(row)) continue;
+      const fonts = fontIssues(row, uses, lookup);
+      if (fonts.length) found.set(key, fonts);
+    }
+    return found;
+  });
+
+  $effect(() => {
+    const data = scan?.preview;
+    const controller = new AbortController();
+    loaded = undefined;
+    if (data) void loadFonts(data, controller.signal).then((ready) => {
+      if (ready && !controller.signal.aborted) loaded = ready;
+    });
+    return () => controller.abort();
+  });
+
+  function toggleFont(id: string) {
+    if (!busy) fonts = fonts.includes(id) ? fonts.filter((f) => f !== id) : [...fonts, id];
+  }
+
+  function showPreview(key: string) {
+    const fonts = warnings.get(key);
+    const uses = surfaces.get(key) ?? [];
+    occurrence = Math.max(0, uses.findIndex((s) => s.runs.some((r) => r.key === key && r.font && fonts?.includes(r.font))));
+    active = key;
+  }
+
+  async function nextWarning() {
+    const keys = Array.from(warnings.keys());
+    const key = keys[(keys.indexOf(active ?? '') + 1) % keys.length];
+    if (!key) return;
+    const index = rows.findIndex((row) => row.field.id === key);
+    page = Math.floor(index / pageSize);
+    showPreview(key);
+    await tick();
+    document.getElementById(id + '-draft-' + index)?.focus();
+  }
 
   function errorLabel(raw: string | null) {
     if (!raw) return wb.text.error;
@@ -63,8 +117,10 @@
 
   function resetScan() {
     scan = null;
+    fonts = [];
     review = null;
     rows = [];
+    active = null;
     page = 0;
     output = null;
     problem = null;
@@ -83,6 +139,7 @@
 
   function openReview(world: WorldScan, pair: LanguagePair, model: string | null, proposal: WorldProposal | null) {
     rows = worldReviewRows(world, proposal);
+    active = null;
     review = { pair, model, proposal };
     page = 0;
     output = null;
@@ -113,7 +170,7 @@
     const selected = changes;
     if (!world || !selected) return;
     return perform('copy', async () => {
-      const destination = await wb.client.call('world_copy', { digest: world.digest, changes: selected });
+      const destination = await wb.client.call('world_copy', { digest: world.digest, changes: selected, fonts });
       if (destination) {
         output = destination;
         void focusHeading('output');
@@ -241,9 +298,18 @@
           <p class="factline">{modelExtraction && review.proposal?.changes.length ? t.modelReview : scan?.pack ? t.packReview : t.review}</p>
           <button class="control quiet" type="button" disabled={busy !== null || !shown.some(isEdited)} onclick={selectPage}>{wb.text.selectShown}</button>
         </div>
+        {#if scan?.preview?.truncated}<p class="warning-text">{t.partialPreview}</p>{/if}
+        {#if warnings.size}
+          <div class="actions justify-between issue">
+            <span class="warning-text" role="status">{t.fontAlert} · {wb.number(warnings.size)}</span>
+            <button type="button" class="control" disabled={busy !== null} onclick={nextWarning}>{t.nextAlert}</button>
+          </div>
+        {/if}
         <div class="world-table">
           <div class="compare-head" aria-hidden="true"><span>{wb.text.source} · {review.pair.source}</span><span>{wb.text.target} · {review.pair.target}</span></div>
-          {#each shown as row (row.field.id)}
+          {#each shown as row, i (row.field.id)}
+            {@const uses = surfaces.get(row.field.id)}
+            {@const alert = warnings.get(row.field.id)}
             {@const kind = t[row.field.kind]}
             <article class={['world-row', { selected: row.checked && isEdited(row) }]}>
               <div class="row-heading">
@@ -256,6 +322,12 @@
                 {#if scan?.pack}
                   <span class="factline">{t.references} · {wb.number(Object.hasOwn(scan.pack.references, row.field.id) ? scan.pack.references[row.field.id]! : 0)}</span>
                 {/if}
+                {#if uses}
+                  <button class="control quiet" type="button" aria-expanded={active === row.field.id}
+                    onclick={() => active === row.field.id ? active = null : showPreview(row.field.id)}>
+                    {alert ? t.fontAlert : t.preview}{#if uses.length > 1} · {uses.length}{/if}
+                  </button>
+                {/if}
               </div>
               {#if scan?.pack && Object.hasOwn(scan.pack.contexts, row.field.id)}
                 {#each scan.pack.contexts[row.field.id] ?? [] as hint}
@@ -267,12 +339,21 @@
                 <div class="stack">
                   <label class="field-label">
                     <span class="sr-only">{wb.text.target} · {kind} · {row.field.id}</span>
-                    <textarea class="field" maxlength={maxUnits[row.field.kind]} rows={row.field.kind === 'book_page' || row.field.kind === 'display_text' ? 4 : 2}
+                    <textarea class="field" id={id + '-draft-' + (page * pageSize + i)} maxlength={maxUnits[row.field.kind]} rows={row.field.kind === 'book_page' || row.field.kind === 'display_text' ? 4 : 2}
                       disabled={busy !== null} bind:value={row.value} oninput={() => { if (!modelExtraction) row.checked = false; }} lang={review.pair.target.replaceAll('_', '-')} dir="auto"></textarea>
                   </label>
+                  {#if alert}
+                    <button class="control quiet warning-text location" type="button" onclick={() => showPreview(row.field.id)}>{t.fontAlert} · {alert.join(' · ')}</button>
+                  {/if}
                   {#if review.proposal && !row.hasSuggestion}<p class="factline">{t.noProposal}</p>{/if}
                 </div>
               </div>
+              {#if uses && active === row.field.id}
+                <WorldPreview surfaces={uses} rows={byId} version={scan?.data_version ?? 0} active={row.field.id} {lookup} {t} initial={occurrence}
+                  {sourceLookup} {fonts} {toggleFont} locked={busy !== null} client={scan?.preview?.client}
+                  editable={scan?.pack ? scan.preview?.editable_fonts ?? [] : []}
+                  sourceLabel={wb.text.source} targetLabel={wb.text.target} previous={wb.text.previous} next={wb.text.next} />
+              {/if}
             </article>
           {/each}
         </div>
@@ -285,6 +366,9 @@
         {/if}
       </section>
       <div class="actions justify-end copy-bar">
+        {#if fonts.length}
+          <span class="factline">{t.fontChanges} · {fonts.join(' · ')}</span>
+        {/if}
         <span class="factline" role="status">{wb.text.selected} · {wb.number(changes?.length ?? 0)}</span>
         <button class="control primary" type="button" disabled={busy !== null || !changes} onclick={writeCopy}>
           <FolderOpen size={16} strokeWidth={1.5} />{changes?.length === 0 ? t.sourceOnly : packOnly ? t.savePack : t.destination}
